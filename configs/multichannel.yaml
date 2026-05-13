@@ -1,0 +1,46 @@
+# Multi-channel configuration: 6 channel input (e.g., RGB+NIR)
+model:
+  input_channels: 6
+  backbone:
+    type: "CSPDarknet"
+    params:
+      base_width: 8
+      base_depth: 1
+  neck:
+    type: "FPN"
+    params:
+      out_channels: 128
+  head:
+    type: "DetectionHead"
+    params:
+      num_classes: 10
+      num_anchors: 3
+
+data:
+  image_size: [640, 640]
+  num_classes: 10
+  num_channels: 6
+  batch_size: 8
+  num_workers: 0
+  train_samples: 100
+  val_samples: 20
+  augmentation:
+    augmentations:
+      - type: "ResizeAug"
+        params:
+          target_size: [640, 640]
+      - type: "NormalizeAug"
+        params:
+          mean: [0.485, 0.456, 0.406]
+          std: [0.229, 0.224, 0.225]
+
+training:
+  epochs: 10
+  lr: 0.001
+  device: "cpu"
+  save_dir: "./checkpoints_multichannel"
+  early_stopping_patience: 5
+
+evaluation:
+  num_classes: 10
+  input_size: [6, 640, 640]

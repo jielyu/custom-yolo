@@ -1,0 +1,28 @@
+[project]
+name = "custom-yolo"
+version = "0.1.0"
+description = "Custom YOLO framework with decoupled data augmentation, model assembly, training, and evaluation modules"
+requires-python = ">=3.8"
+license = { text = "AGPL-3.0" }
+dependencies = [
+    "torch",
+    "torchvision",
+    "numpy",
+    "opencv-python",
+    "pyyaml",
+    "albumentations",
+    "tqdm",
+    "thop",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+    "pytest-cov",
+    "black",
+    "ruff",
+]
+
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
