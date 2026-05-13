@@ -46,17 +46,25 @@ class Evaluator:
                 labels = batch.get("labels")
 
                 outputs = self.model(image)
-                predictions = outputs.get("predictions", outputs)
 
-                if isinstance(predictions, list):
-                    # Take the highest-resolution prediction
-                    pred = predictions[0]
-                    # pred shape: (B, na, 5+num_classes, H, W)
-                    # Extract class scores
-                    class_scores = pred[:, 0, 4:, :, :]  # (B, num_classes, H, W)
-                    batch_preds = class_scores.mean(dim=[2, 3]).argmax(dim=1)  # (B,)
+                # Handle both head formats:
+                # - YOLOv8DetectHead: {'bbox_preds': [...], 'cls_preds': [...]}
+                # - DetectionHead: {'predictions': [(B, na, 5+nc, H, W), ...]}
+                if 'cls_preds' in outputs:
+                    # Anchor-free head: use cls_preds from largest scale (highest res)
+                    cls_scores = outputs['cls_preds'][0]  # (B, nc, H, W)
+                    batch_preds = cls_scores.mean(dim=[2, 3]).argmax(dim=1)  # (B,)
+                elif 'predictions' in outputs:
+                    predictions = outputs['predictions']
+                    if isinstance(predictions, list):
+                        pred = predictions[0]  # (B, na, 5+num_classes, H, W)
+                        class_scores = pred[:, 0, 4:, :, :]  # (B, num_classes, H, W)
+                        batch_preds = class_scores.mean(dim=[2, 3]).argmax(dim=1)
+                    else:
+                        batch_preds = predictions.argmax(dim=1)
                 else:
-                    batch_preds = predictions.argmax(dim=1)
+                    # Fallback: treat outputs directly
+                    batch_preds = outputs.argmax(dim=1)
 
                 all_preds.append(batch_preds.cpu())
                 if labels is not None:

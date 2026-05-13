@@ -8,15 +8,35 @@ import torch.nn as nn
 from core.model.registry import ModelRegistry
 
 # Import to trigger decorator registrations
+# Existing backbones
 import core.model.backbones.cspdarknet  # noqa: F401
 import core.model.backbones.resnet  # noqa: F401
 import core.model.backbones.mobilenet  # noqa: F401
+# Version backbones
+import core.model.backbones.yolov5_backbone  # noqa: F401
+import core.model.backbones.yolov8_backbone  # noqa: F401
+import core.model.backbones.yolov9_backbone  # noqa: F401
+import core.model.backbones.yolov10_backbone  # noqa: F401
+import core.model.backbones.yolov11_backbone  # noqa: F401
+import core.model.backbones.yolov12_backbone  # noqa: F401
+# Existing necks
 import core.model.necks.fpn  # noqa: F401
 import core.model.necks.panet  # noqa: F401
 import core.model.necks.bifpn  # noqa: F401
+# Version necks
+import core.model.necks.yolov5_neck  # noqa: F401
+import core.model.necks.yolov8_neck  # noqa: F401
+import core.model.necks.yolov9_neck  # noqa: F401
+import core.model.necks.yolov10_neck  # noqa: F401
+import core.model.necks.yolov11_neck  # noqa: F401
+import core.model.necks.yolov12_neck  # noqa: F401
+# Existing heads
 import core.model.heads.detection_head  # noqa: F401
 import core.model.heads.segmentation_head  # noqa: F401
 import core.model.heads.pose_head  # noqa: F401
+# Version heads
+import core.model.heads.yolov8_head  # noqa: F401
+import core.model.heads.yolov10_head  # noqa: F401
 
 
 class YOLOModel(nn.Module):
@@ -48,16 +68,30 @@ class ModelAssembler:
         "CSPDarknet": {"input_channels", "base_width", "base_depth"},
         "ResNet": {"input_channels", "layers", "base_width"},
         "MobileNet": {"input_channels", "base_width"},
+        "YOLOv5Backbone": {"input_channels", "width_multiple", "depth_multiple"},
+        "YOLOv8Backbone": {"input_channels", "width_multiple", "depth_multiple", "max_channels"},
+        "YOLOv9Backbone": {"input_channels", "width_multiple", "depth_multiple", "use_aux_branch"},
+        "YOLOv10Backbone": {"input_channels", "width_multiple", "depth_multiple", "max_channels"},
+        "YOLOv11Backbone": {"input_channels", "width_multiple", "depth_multiple"},
+        "YOLOv12Backbone": {"input_channels", "width_multiple", "depth_multiple", "area_kernel"},
     }
     _NECK_KWARGS = {
         "FPN": {"in_channels_list", "out_channels"},
         "PANet": {"in_channels_list", "out_channels"},
         "BiFPN": {"in_channels_list", "out_channels", "num_layers"},
+        "YOLOv5Neck": {"in_channels_list", "out_channels"},
+        "YOLOv8Neck": {"in_channels_list", "out_channels"},
+        "YOLOv9Neck": {"in_channels_list", "out_channels"},
+        "YOLOv10Neck": {"in_channels_list", "out_channels"},
+        "YOLOv11Neck": {"in_channels_list", "out_channels"},
+        "YOLOv12Neck": {"in_channels_list", "out_channels", "area_kernel"},
     }
     _HEAD_KWARGS = {
         "DetectionHead": {"in_channels_list", "num_classes", "num_anchors"},
         "SegmentationHead": {"in_channels_list", "num_classes"},
         "PoseHead": {"in_channels_list", "num_keypoints"},
+        "YOLOv8DetectHead": {"in_channels_list", "num_classes"},
+        "YOLOv10DetectHead": {"in_channels_list", "num_classes"},
     }
 
     @staticmethod

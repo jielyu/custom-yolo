@@ -4,7 +4,7 @@ from typing import Optional, Dict, Any, Tuple
 
 from torch.utils.data import DataLoader
 
-from core.data.dataset import DetectionDataset, DualImageDataset
+from core.data.dataset import DetectionDataset, DualImageDataset, COCODataset
 from core.data.augmentations import AugmentationPipeline, build_augmentation_pipeline
 
 
@@ -92,12 +92,27 @@ def build_dataloaders_from_config(
     num_classes = data_config.get("num_classes", 10)
     num_channels = data_config.get("num_channels", 3)
     use_dual_image = data_config.get("use_dual_image", False)
+    dataset_type = data_config.get("dataset_type", "synthetic")  # "synthetic" or "coco"
 
     if augmentation_pipeline is None:
         augmentation_pipeline = build_augmentation_pipeline(data_config.get("augmentation", None))
 
     # Create training dataset
-    if use_dual_image:
+    if dataset_type == "coco":
+        data_root = data_config.get("data_root", ".")
+        train_split = data_config.get("train_split", "train2017")
+        train_max = data_config.get("train_samples", None)
+        if train_max == 0:
+            train_max = None
+        train_dataset = COCODataset(
+            data_root=data_root,
+            split=train_split,
+            image_size=image_size,
+            num_classes=num_classes,
+            transform=augmentation_pipeline,
+            max_samples=train_max,
+        )
+    elif use_dual_image:
         train_dataset = DualImageDataset(
             num_samples=data_config.get("train_samples", 100),
             image_size=image_size,
@@ -116,24 +131,39 @@ def build_dataloaders_from_config(
     train_loader = create_dataloader(train_dataset, batch_size=batch_size, shuffle=True, num_workers=num_workers)
 
     # Create validation dataset if configured
-    val_samples = data_config.get("val_samples")
     val_loader = None
-    if val_samples is not None and val_samples > 0:
-        if use_dual_image:
-            val_dataset = DualImageDataset(
-                num_samples=val_samples,
-                image_size=image_size,
-                num_classes=num_classes,
-                transform=augmentation_pipeline,
-            )
-        else:
-            val_dataset = DetectionDataset(
-                num_samples=val_samples,
-                image_size=image_size,
-                num_classes=num_classes,
-                num_channels=num_channels,
-                transform=augmentation_pipeline,
-            )
+    if dataset_type == "coco":
+        val_split = data_config.get("val_split", "val2017")
+        val_samples = data_config.get("val_samples", None)
+        if val_samples == 0:
+            val_samples = None
+        val_dataset = COCODataset(
+            data_root=data_root,
+            split=val_split,
+            image_size=image_size,
+            num_classes=num_classes,
+            transform=augmentation_pipeline,
+            max_samples=val_samples,
+        )
         val_loader = create_dataloader(val_dataset, batch_size=batch_size, shuffle=False, num_workers=num_workers)
+    else:
+        val_samples = data_config.get("val_samples")
+        if val_samples is not None and val_samples > 0:
+            if use_dual_image:
+                val_dataset = DualImageDataset(
+                    num_samples=val_samples,
+                    image_size=image_size,
+                    num_classes=num_classes,
+                    transform=augmentation_pipeline,
+                )
+            else:
+                val_dataset = DetectionDataset(
+                    num_samples=val_samples,
+                    image_size=image_size,
+                    num_classes=num_classes,
+                    num_channels=num_channels,
+                    transform=augmentation_pipeline,
+                )
+            val_loader = create_dataloader(val_dataset, batch_size=batch_size, shuffle=False, num_workers=num_workers)
 
     return train_loader, val_loader

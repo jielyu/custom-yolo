@@ -2,17 +2,18 @@
 name = "custom-yolo"
 version = "0.1.0"
 description = "Custom YOLO framework with decoupled data augmentation, model assembly, training, and evaluation modules"
-requires-python = ">=3.8"
+requires-python = ">=3.9"
 license = { text = "AGPL-3.0" }
 dependencies = [
-    "torch",
-    "torchvision",
     "numpy",
     "opencv-python",
     "pyyaml",
     "albumentations",
     "tqdm",
     "thop",
+    "torch==2.6.0+cu124",
+    "torchvision==0.21.0+cu124",
+    "pycocotools>=2.0.11",
 ]
 
 [project.optional-dependencies]
@@ -22,6 +23,26 @@ dev = [
     "black",
     "ruff",
 ]
+
+[[tool.uv.index]]
+name = "aliyun"
+url = "https://mirrors.aliyun.com/pypi/simple/"
+default = true
+
+[[tool.uv.index]]
+name = "pytorch-cu124"
+url = "https://download.pytorch.org/whl/cu124"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu124" }
+torchvision = { index = "pytorch-cu124" }
+
+[tool.setuptools.packages.find]
+include = ["core*", "scripts*"]
+
+[tool.setuptools.package-dir]
+"" = "."
 
 [build-system]
 requires = ["setuptools"]

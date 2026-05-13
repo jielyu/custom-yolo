@@ -1,0 +1,43 @@
+# YOLOv12 Nano — COCO 2017 training config
+model:
+  input_channels: 3
+  backbone:
+    type: "YOLOv12Backbone"
+    params:
+      width_multiple: 0.25
+      depth_multiple: 0.33
+  neck:
+    type: "YOLOv12Neck"
+    params:
+      out_channels: 256
+  head:
+    type: "YOLOv8DetectHead"
+    params:
+      num_classes: 80
+
+data:
+  dataset_type: "coco"
+  data_root: "/home/jielyu/Datasets/MSCOCO"
+  train_split: "train2017"
+  val_split: "val2017"
+  image_size: [640, 640]
+  num_classes: 80
+  num_channels: 3
+  batch_size: 16
+  num_workers: 4
+  augmentation:
+    augmentations:
+      - type: "ResizeAug"
+        params:
+          target_size: [640, 640]
+      - type: "NormalizeAug"
+        params:
+          mean: [0.485, 0.456, 0.406]
+          std: [0.229, 0.224, 0.225]
+
+training:
+  epochs: 50
+  lr: 0.001
+  device: "cuda"
+  save_dir: "./checkpoints/yolov12n_coco"
+  early_stopping_patience: 10

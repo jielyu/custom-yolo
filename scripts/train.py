@@ -57,10 +57,12 @@ def main():
 
     # Create callbacks
     save_dir = training_config.get("save_dir", "./checkpoints")
+    data_config = config.get("data", {})
+    num_classes = data_config.get("num_classes", 80)
     callbacks = [
-        ModelCheckpoint(save_dir=save_dir),
+        ModelCheckpoint(save_dir=save_dir, save_best_only=False),
         EarlyStopping(patience=training_config.get("early_stopping_patience", 10)),
-        EvaluationCallback(),
+        EvaluationCallback(num_classes=num_classes, max_val_batches=0),
     ]
 
     # Train

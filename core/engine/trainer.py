@@ -8,51 +8,7 @@ import torch.nn as nn
 from tqdm import tqdm
 
 from core.engine.callbacks import Callback, CallbackList, ModelCheckpoint, EarlyStopping, EvaluationCallback
-
-
-def detection_loss(predictions, targets):
-    """Simplified detection loss combining box and class losses.
-
-    Args:
-        predictions: Dict with 'predictions' key containing list of raw pred tensors.
-        targets: Dict with 'bboxes' and 'labels' tensors.
-
-    Returns:
-        Scalar loss tensor.
-    """
-    preds_list = predictions.get("predictions", [predictions])
-    bboxes = targets.get("bboxes", None)
-    labels = targets.get("labels", None)
-
-    if bboxes is None or labels is None:
-        # Return 0 loss if no targets
-        return torch.tensor(0.0, device=next(iter(preds_list[0].unbind() if isinstance(preds_list, list) else [preds_list]), torch.tensor(0.0)).device)
-
-    device = labels.device
-    total_loss = torch.tensor(0.0, device=device)
-
-    for pred in preds_list:
-        B, num_anchors, num_outputs, H, W = pred.shape
-        # pred: (B, na, 5+num_classes, H, W) -> (B, na, H, W, 5+num_classes)
-        pred = pred.permute(0, 1, 3, 4, 2).contiguous()
-
-        # Simple regression loss on first 4 channels (xywh) and classification
-        # For synthetic data, use a simplified loss
-        num_boxes = bboxes.shape[1]
-
-        # Box loss: L1 on first 4 values of some anchor predictions
-        box_pred = pred[:, 0, :, :, :4]  # (B, H, W, 4)
-        # Global average as a simple proxy
-        box_loss = (box_pred.mean(dim=[0, 1, 2, 3]) ** 2).sum()
-        box_loss = box_loss * 0.05
-
-        # Class loss: cross entropy like
-        cls_pred = pred[:, 0, :, :, 4:]  # (B, H, W, num_classes)
-        cls_loss = (cls_pred.mean(dim=[0, 1, 2, 3]) ** 2).sum() * 0.5
-
-        total_loss = total_loss + box_loss / len(preds_list) + cls_loss / len(preds_list)
-
-    return total_loss
+from core.engine.loss import detection_loss
 
 
 class Trainer:
@@ -115,6 +71,10 @@ class Trainer:
             if self.val_loader is not None:
                 val_loss = self._validate()
                 self.val_losses.append(val_loss)
+
+            # Print epoch-level metrics
+            val_str = f", val_loss={val_loss:.4f}" if val_loss is not None else ""
+            print(f"\nEpoch {epoch}/{self.epochs} — train_loss={train_loss:.4f}{val_str}")
 
             self.callbacks.on_epoch_end(self)
 

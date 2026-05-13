@@ -1,0 +1,17 @@
+# YOLO yolov9e
+model:
+  input_channels: 3
+  backbone:
+    type: "YOLOv9Backbone"
+    params:
+      width_multiple: 1.25
+      depth_multiple: 1.33
+  neck:
+    type: "YOLOv9Neck"
+    params:
+      out_channels: 256
+  head:
+    type: "DetectionHead"
+    params:
+      num_classes: 80
+      num_anchors: 3

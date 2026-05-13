@@ -1,0 +1,16 @@
+# YOLO yolov8x
+model:
+  input_channels: 3
+  backbone:
+    type: "YOLOv8Backbone"
+    params:
+      width_multiple: 1.25
+      depth_multiple: 1.00
+  neck:
+    type: "YOLOv8Neck"
+    params:
+      out_channels: 256
+  head:
+    type: "YOLOv8DetectHead"
+    params:
+      num_classes: 80
