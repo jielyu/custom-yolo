@@ -5,6 +5,7 @@ import os
 from typing import Optional, Dict, Any, List
 
 import torch
+import numpy as np
 
 
 class Callback(ABC):
@@ -204,7 +205,7 @@ class EvaluationCallback(Callback):
         }
 
         # Compute detection mAP if val_loader available
-        if trainer.val_loader is not None:
+        if getattr(trainer, "val_loader", None) is not None:
             mAP, ap50 = self._compute_map(trainer)
             metrics["mAP"] = mAP
             metrics["ap50"] = ap50
@@ -227,21 +228,28 @@ class EvaluationCallback(Callback):
         print(f"Epoch {epoch} eval — train_loss={train_l}, val_loss={val_l}, {mAP_s}")
 
     def _compute_map(self, trainer):
-        """Compute detection mAP on validation set using YOLOv8DetectHead output."""
-        from core.engine.loss import bbox_iou
+        """Compute COCO-style detection mAP using pycocotools.
+
+        Supports both YOLOv8DetectHead (bbox_preds/cls_preds) and
+        DetectionHead (predictions) output formats.
+
+        Returns:
+            Tuple of (mAP@0.5:0.95, mAP@0.5).
+        """
+        from core.evaluation.metrics import compute_coco_map
 
         make_anchors_fn, dist2bbox_fn = self._get_decode_fn()
         model = trainer.model
         model.eval()
         device = trainer.device
 
-        # Fixed strides and reg_max for YOLOv8DetectHead
-        strides = (8, 16, 32)
-        reg_max = 16
-
-        # Per-class: collect (confidence, matched_or_not) for AP computation
-        per_class_preds = [[] for _ in range(self.num_classes)]
-        per_class_n_gt = [0] * self.num_classes
+        # Collect per-image data
+        all_gt_boxes: List[np.ndarray] = []
+        all_gt_labels: List[np.ndarray] = []
+        all_pred_boxes: List[np.ndarray] = []
+        all_pred_scores: List[np.ndarray] = []
+        all_pred_labels: List[np.ndarray] = []
+        image_hw = (640, 640)  # fallback
 
         num_batches = 0
         with torch.no_grad():
@@ -254,129 +262,211 @@ class EvaluationCallback(Callback):
                     for k, v in batch.items()
                 }
                 image = batch["image"]
-                gt_bboxes = batch.get("bboxes")  # (B, M, 4) xyxy
-                gt_labels = batch.get("labels")  # (B, M)
+                gt_bboxes = batch.get("bboxes")
+                gt_labels = batch.get("labels")
+
+                B, _, H_img, W_img = image.shape
+                image_hw = (H_img, W_img)
 
                 outputs = model(image)
 
-                if "bbox_preds" not in outputs or "cls_preds" not in outputs:
-                    num_batches += 1
-                    continue
-
-                bbox_preds = outputs["bbox_preds"]
-                cls_preds = outputs["cls_preds"]
-                B = bbox_preds[0].shape[0]
-
-                # Decode predictions
-                feat_shapes = [(bp.shape[2], bp.shape[3]) for bp in bbox_preds]
-                anchor_points, _ = make_anchors_fn(feat_shapes, strides, 0.5)
-                anchor_points = anchor_points.to(device)
-
-                all_bbox = []
-                all_cls = []
-
-                for i, (bp, cp) in enumerate(zip(bbox_preds, cls_preds)):
-                    _, _, H, W = bp.shape
-                    n = H * W
-                    # Reshape: (B, 4*reg_max, H, W) → (B, n, 4*reg_max)
-                    bp_flat = bp.view(B, 4 * reg_max, n).permute(0, 2, 1).contiguous()
-                    cp_flat = (
-                        cp.view(B, self.num_classes, n).permute(0, 2, 1).contiguous()
-                    )
-                    all_bbox.append(bp_flat)
-                    all_cls.append(cp_flat)
-
-                flat_bbox = torch.cat(all_bbox, dim=1)  # (B, N, 4*reg_max)
-                flat_cls = torch.cat(all_cls, dim=1)  # (B, N, nc)
-                N_total = flat_bbox.shape[1]
-
-                # DFL decode
-                pred_distri = flat_bbox.view(B, N_total * 4, reg_max).softmax(dim=-1)
-                proj = torch.arange(reg_max, dtype=torch.float32, device=device)
-                pred_dist = (pred_distri * proj).sum(dim=-1).view(B, N_total, 4)
-                decoded_boxes = dist2bbox_fn(
-                    pred_dist, anchor_points, xywh=False
-                )  # (B, N, 4)
-                cls_scores = flat_cls.sigmoid()  # (B, N, nc)
-
-                # Per sample matching
+                # --- Collect per-image GT ---
                 for b_idx in range(B):
-                    boxes = decoded_boxes[b_idx]  # (N, 4)
-                    scores = cls_scores[b_idx]  # (N, nc)
-                    gt_box = gt_bboxes[b_idx] if gt_bboxes is not None else None
-                    gt_lbl = gt_labels[b_idx] if gt_labels is not None else None
-
-                    # Count valid GTs per class
-                    if gt_lbl is not None:
+                    if gt_bboxes is not None and gt_labels is not None:
+                        gt_box = gt_bboxes[b_idx].cpu().numpy()
+                        gt_lbl = gt_labels[b_idx].cpu().numpy()
                         valid = gt_lbl >= 0
-                        for cls_id in gt_lbl[valid].long().tolist():
-                            per_class_n_gt[cls_id] += 1
+                        all_gt_boxes.append(gt_box[valid])
+                        all_gt_labels.append(gt_lbl[valid])
+                    else:
+                        all_gt_boxes.append(
+                            np.zeros((0, 4), dtype=np.float32)
+                        )
+                        all_gt_labels.append(
+                            np.zeros((0,), dtype=np.int64)
+                        )
 
-                    # Get top-k predictions per class
-                    for c in range(self.num_classes):
-                        cls_conf = scores[:, c]  # (N,)
-                        if cls_conf.max() == 0:
-                            continue
-                        # Keep top-k per image for this class
-                        k = min(self.max_detections, cls_conf.numel())
-                        topk_conf, topk_idx = cls_conf.topk(k)
-                        topk_boxes = boxes[topk_idx]  # (k, 4)
+                # --- Decode predictions per image ---
+                if "bbox_preds" in outputs and "cls_preds" in outputs:
+                    decoded = self._decode_v8_predictions(
+                        outputs, B, H_img, W_img,
+                        make_anchors_fn, dist2bbox_fn, device,
+                    )
+                elif "predictions" in outputs:
+                    decoded = self._decode_v5_predictions(
+                        outputs, B, H_img, W_img, device,
+                    )
+                else:
+                    decoded = [
+                        (
+                            np.zeros((0, 4), dtype=np.float32),
+                            np.zeros((0,), dtype=np.float32),
+                            np.zeros((0,), dtype=np.int64),
+                        )
+                        for _ in range(B)
+                    ]
 
-                        for conf, pred_box in zip(topk_conf, topk_boxes):
-                            matched = False
-                            if gt_box is not None and gt_lbl is not None:
-                                gt_mask = gt_lbl == c
-                                if gt_mask.any():
-                                    gt_match = gt_box[gt_mask]  # (n_gt_c, 4)
-                                    ious = bbox_iou(
-                                        pred_box.unsqueeze(0), gt_match, xywh=False
-                                    ).squeeze(-1)
-                                    if (
-                                        ious.numel() > 0
-                                        and ious.max() > self.iou_threshold
-                                    ):
-                                        matched = True
-                            per_class_preds[c].append((conf.item(), matched))
+                for det_boxes, det_scores, det_labels in decoded:
+                    all_pred_boxes.append(det_boxes)
+                    all_pred_scores.append(det_scores)
+                    all_pred_labels.append(det_labels)
 
                 num_batches += 1
 
-        # Compute AP per class
-        aps = []
-        for c in range(self.num_classes):
-            if per_class_n_gt[c] == 0:
-                continue
-            preds = per_class_preds[c]
-            if not preds:
-                continue
-            # Sort by confidence descending
-            preds.sort(key=lambda x: x[0], reverse=True)
-            tp = []
-            fp = []
-            seen_gt = (
-                set()
-            )  # Track assigned GTs (per-class, simplified: no per-GT tracking)
-            # Actually for proper AP, we need to track each GT assignment.
-            # For simplicity, use confidence-weighted approach
-            for conf, matched in preds:
-                tp.append(1.0 if matched else 0.0)
-                fp.append(0.0 if matched else 1.0)
-
-            tp = torch.tensor(tp).cumsum(0)
-            fp = torch.tensor(fp).cumsum(0)
-            n_gt = per_class_n_gt[c]
-            recall = tp / n_gt
-            precision = tp / (tp + fp + 1e-7)
-
-            # 101-point interpolated AP
-            ap = 0.0
-            for r in torch.linspace(0, 1, 101):
-                mask = recall >= r
-                if mask.any():
-                    ap += precision[mask].max().item() / 101.0
-            aps.append(ap)
-
-        mAP = sum(aps) / len(aps) if aps else 0.0
-        ap50 = mAP  # for consistency at single IoU threshold
+        # Compute COCO metrics
+        coco = compute_coco_map(
+            all_pred_boxes, all_pred_scores, all_pred_labels,
+            all_gt_boxes, all_gt_labels,
+            image_hw, self.num_classes,
+        )
+        mAP = coco["mAP@0.5:0.95"]
+        ap50 = coco["mAP@0.5"]
 
         model.train()
         return mAP, ap50
+
+    def _decode_v8_predictions(
+        self, outputs, B, H_img, W_img,
+        make_anchors_fn, dist2bbox_fn, device,
+    ):
+        """Decode YOLOv8DetectHead DFL-based predictions."""
+        bbox_preds = outputs["bbox_preds"]
+        cls_preds = outputs["cls_preds"]
+        reg_max = 16
+        strides = (8, 16, 32)
+        strides = strides[: len(bbox_preds)]
+
+        feat_shapes = [(bp.shape[2], bp.shape[3]) for bp in bbox_preds]
+        anchor_points, stride_tensor = make_anchors_fn(feat_shapes, strides, 0.5)
+        anchor_points = anchor_points.to(device)
+        stride_tensor = stride_tensor.to(device)
+
+        all_bbox = []
+        all_cls = []
+        nc = cls_preds[0].shape[1]
+
+        for bp, cp in zip(bbox_preds, cls_preds):
+            _, _, H, W = bp.shape
+            n = H * W
+            bp_flat = bp.view(B, 4 * reg_max, n).permute(0, 2, 1).contiguous()
+            cp_flat = cp.view(B, nc, n).permute(0, 2, 1).contiguous()
+            all_bbox.append(bp_flat)
+            all_cls.append(cp_flat)
+
+        flat_bbox = torch.cat(all_bbox, dim=1)
+        flat_cls = torch.cat(all_cls, dim=1)
+        N_total = flat_bbox.shape[1]
+
+        pred_distri = flat_bbox.view(B, N_total * 4, reg_max).softmax(dim=-1)
+        proj = torch.arange(reg_max, dtype=torch.float32, device=device)
+        pred_dist = (pred_distri * proj).sum(dim=-1).view(B, N_total, 4)
+        # Scale DFL distances from feature-map space to pixel space
+        pred_dist = pred_dist * stride_tensor.view(1, -1, 1)
+        decoded_boxes = dist2bbox_fn(pred_dist, anchor_points, xywh=False)
+        cls_scores = flat_cls.sigmoid()
+
+        results = []
+        for b_idx in range(B):
+            boxes = decoded_boxes[b_idx].cpu().numpy()
+            scores_all = cls_scores[b_idx].cpu().numpy()
+            max_scores = scores_all.max(axis=1)
+            max_labels = scores_all.argmax(axis=1)
+
+            k = min(self.max_detections, len(max_scores))
+            if k > 0:
+                topk_idx = np.argpartition(max_scores, -k)[-k:]
+                topk_idx = topk_idx[np.argsort(max_scores[topk_idx])[::-1]]
+            else:
+                topk_idx = np.array([], dtype=np.int64)
+
+            results.append((
+                boxes[topk_idx].astype(np.float32),
+                max_scores[topk_idx].astype(np.float32),
+                max_labels[topk_idx].astype(np.int64),
+            ))
+        return results
+
+    def _decode_v5_predictions(
+        self, outputs, B, H_img, W_img, device,
+    ):
+        """Decode DetectionHead (YOLOv5-style) predictions."""
+        predictions = outputs["predictions"]
+        if not isinstance(predictions, list) or len(predictions) == 0:
+            return [
+                (
+                    np.zeros((0, 4), dtype=np.float32),
+                    np.zeros((0,), dtype=np.float32),
+                    np.zeros((0,), dtype=np.int64),
+                )
+                for _ in range(B)
+            ]
+
+        num_scales = len(predictions)
+        strides = (8, 16, 32)[-num_scales:] if num_scales <= 3 else [8, 16, 32]
+
+        all_decoded_boxes = []
+        all_decoded_scores = []
+        all_decoded_labels = []
+
+        for scale_idx, pred in enumerate(predictions):
+            _, na, no, H, W = pred.shape
+            stride = strides[scale_idx]
+
+            gy, gx = torch.meshgrid(
+                torch.arange(H, device=device, dtype=torch.float32),
+                torch.arange(W, device=device, dtype=torch.float32),
+                indexing="ij",
+            )
+            grid_x = gx.view(1, 1, H, W).expand(B, na, -1, -1)
+            grid_y = gy.view(1, 1, H, W).expand(B, na, -1, -1)
+
+            # Only anchor 0 (matches loss simplification)
+            a = 0
+            tx = pred[:, a, 0, :, :]
+            ty = pred[:, a, 1, :, :]
+            tw = pred[:, a, 2, :, :]
+            th = pred[:, a, 3, :, :]
+            obj = pred[:, a, 4, :, :]
+            cls_logits = pred[:, a, 5:, :, :]
+
+            cx = (tx.sigmoid() + grid_x[:, 0, :, :]) * stride
+            cy = (ty.sigmoid() + grid_y[:, 0, :, :]) * stride
+            bw = tw * stride
+            bh = th * stride
+
+            x1 = cx - bw / 2
+            y1 = cy - bh / 2
+            x2 = cx + bw / 2
+            y2 = cy + bh / 2
+
+            boxes = torch.stack([x1, y1, x2, y2], dim=-1)
+            scores = obj.sigmoid() * cls_logits.sigmoid().max(dim=1).values
+            labels = cls_logits.sigmoid().argmax(dim=1)
+
+            all_decoded_boxes.append(boxes.view(B, -1, 4))
+            all_decoded_scores.append(scores.view(B, -1))
+            all_decoded_labels.append(labels.view(B, -1))
+
+        cat_boxes = torch.cat(all_decoded_boxes, dim=1)
+        cat_scores = torch.cat(all_decoded_scores, dim=1)
+        cat_labels = torch.cat(all_decoded_labels, dim=1)
+
+        results = []
+        for b_idx in range(B):
+            boxes_np = cat_boxes[b_idx].cpu().numpy()
+            scores_np = cat_scores[b_idx].cpu().numpy()
+            labels_np = cat_labels[b_idx].cpu().numpy()
+
+            k = min(self.max_detections, len(scores_np))
+            if k > 0:
+                topk_idx = np.argpartition(scores_np, -k)[-k:]
+                topk_idx = topk_idx[np.argsort(scores_np[topk_idx])[::-1]]
+            else:
+                topk_idx = np.array([], dtype=np.int64)
+
+            results.append((
+                boxes_np[topk_idx].astype(np.float32),
+                scores_np[topk_idx].astype(np.float32),
+                labels_np[topk_idx].astype(np.int64),
+            ))
+        return results

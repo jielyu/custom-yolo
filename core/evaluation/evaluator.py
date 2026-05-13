@@ -1,11 +1,13 @@
 """Independent evaluator for model performance assessment."""
 
 import time
-from typing import Dict, Any, Optional
+from typing import Dict, Any, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
 import numpy as np
+
+from core.evaluation.metrics import compute_coco_map
 
 try:
     from thop import profile, clever_format
@@ -30,13 +32,21 @@ class Evaluator:
         """Run full evaluation on a data loader.
 
         Returns:
-            Dict with keys: accuracy, map, fps, inference_time_ms,
-            num_params, flops, report.
+            Dict with keys: accuracy, map (mAP@0.5:0.95), map50, map75, fps,
+            inference_time_ms, num_params, flops, report.
         """
         self.model.eval()
 
         all_preds = []
         all_targets = []
+
+        # COCO-format collection: per-image arrays
+        all_gt_boxes: List[np.ndarray] = []
+        all_gt_labels: List[np.ndarray] = []
+        all_pred_boxes: List[np.ndarray] = []
+        all_pred_scores: List[np.ndarray] = []
+        all_pred_labels: List[np.ndarray] = []
+        image_size: Tuple[int, int] = (640, 640)  # default fallback
 
         with torch.no_grad():
             for batch in data_loader:
@@ -44,14 +54,12 @@ class Evaluator:
                          for k, v in batch.items()}
                 image = batch["image"]
                 labels = batch.get("labels")
+                bboxes = batch.get("bboxes")
 
                 outputs = self.model(image)
 
-                # Handle both head formats:
-                # - YOLOv8DetectHead: {'bbox_preds': [...], 'cls_preds': [...]}
-                # - DetectionHead: {'predictions': [(B, na, 5+nc, H, W), ...]}
+                # --- Classification (keep existing logic) ---
                 if 'cls_preds' in outputs:
-                    # Anchor-free head: use cls_preds from largest scale (highest res)
                     cls_scores = outputs['cls_preds'][0]  # (B, nc, H, W)
                     batch_preds = cls_scores.mean(dim=[2, 3]).argmax(dim=1)  # (B,)
                 elif 'predictions' in outputs:
@@ -63,14 +71,36 @@ class Evaluator:
                     else:
                         batch_preds = predictions.argmax(dim=1)
                 else:
-                    # Fallback: treat outputs directly
                     batch_preds = outputs.argmax(dim=1)
 
                 all_preds.append(batch_preds.cpu())
                 if labels is not None:
-                    # Use first valid label for each sample
                     sample_labels = labels[:, 0] if labels.dim() > 1 else labels
                     all_targets.append(sample_labels.cpu())
+
+                # --- Detection: collect per-image GT and predictions ---
+                B = image.shape[0]
+                _, _, H_img, W_img = image.shape
+                image_size = (H_img, W_img)
+
+                # Collect per-image ground truth
+                for b_idx in range(B):
+                    if bboxes is not None and labels is not None:
+                        gt_box = bboxes[b_idx].cpu().numpy()
+                        gt_lbl = labels[b_idx].cpu().numpy()
+                        valid = gt_lbl >= 0
+                        all_gt_boxes.append(gt_box[valid])
+                        all_gt_labels.append(gt_lbl[valid])
+                    else:
+                        all_gt_boxes.append(np.zeros((0, 4), dtype=np.float32))
+                        all_gt_labels.append(np.zeros((0,), dtype=np.int64))
+
+                # Decode predictions per image
+                decoded = self._decode_predictions(outputs, image_size)
+                for det_boxes, det_scores, det_labels in decoded:
+                    all_pred_boxes.append(det_boxes)
+                    all_pred_scores.append(det_scores)
+                    all_pred_labels.append(det_labels)
 
         preds = torch.cat(all_preds) if all_preds else torch.tensor([])
         targets = torch.cat(all_targets) if all_targets else torch.tensor([])
@@ -81,10 +111,18 @@ class Evaluator:
         if len(preds) > 0 and len(targets) > 0:
             correct = (preds == targets).sum().item()
             metrics["accuracy"] = correct / len(targets)
-            metrics["map"] = self._compute_simple_map(preds, targets, num_classes)
         else:
             metrics["accuracy"] = 0.0
-            metrics["map"] = 0.0
+
+        # COCO mAP
+        coco_metrics = compute_coco_map(
+            all_pred_boxes, all_pred_scores, all_pred_labels,
+            all_gt_boxes, all_gt_labels,
+            image_size, num_classes,
+        )
+        metrics["map"] = coco_metrics["mAP@0.5:0.95"]  # keep "map" for backward compat
+        metrics["map50"] = coco_metrics["mAP@0.5"]
+        metrics["map75"] = coco_metrics["mAP@0.75"]
 
         # Model complexity
         metrics["num_params"] = self.count_params()
@@ -100,26 +138,198 @@ class Evaluator:
 
         return metrics
 
-    def _compute_simple_map(self, preds, targets, num_classes: int) -> float:
-        """Simplified mAP computation (per-class average precision)."""
-        aps = []
-        for c in range(num_classes):
-            pred_c = (preds == c)
-            target_c = (targets == c)
-            tp = (pred_c & target_c).sum().item()
-            fp = (pred_c & ~target_c).sum().item()
-            fn = (~pred_c & target_c).sum().item()
-            if tp + fp > 0:
-                precision = tp / (tp + fp)
+    def _decode_predictions(
+        self, outputs: Dict[str, Any], image_size: Tuple[int, int]
+    ) -> List[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        """Decode model outputs to per-image (boxes, scores, labels) tuples.
+
+        Supports both YOLOv8DetectHead (bbox_preds/cls_preds) and
+        DetectionHead (predictions) output formats.
+
+        Args:
+            outputs: Model output dict.
+            image_size: (H, W) of input images.
+
+        Returns:
+            List of (boxes_xyxy, scores, labels) per image, each numpy.
+        """
+        H_img, W_img = image_size
+
+        if "bbox_preds" in outputs and "cls_preds" in outputs:
+            return self._decode_v8_predictions(outputs, H_img, W_img)
+        elif "predictions" in outputs:
+            return self._decode_v5_predictions(outputs, H_img, W_img)
+        else:
+            # Fallback: return empty per-image
+            B = 1
+            for v in outputs.values():
+                if isinstance(v, list) and len(v) > 0:
+                    B = v[0].shape[0]
+                    break
+            return [
+                (np.zeros((0, 4), dtype=np.float32), np.zeros((0,), dtype=np.float32),
+                 np.zeros((0,), dtype=np.int64))
+                for _ in range(B)
+            ]
+
+    def _decode_v8_predictions(
+        self, outputs: Dict[str, Any], H_img: int, W_img: int
+    ) -> List[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        """Decode YOLOv8DetectHead DFL-based predictions."""
+        from core.engine.loss import make_anchors, dist2bbox
+
+        bbox_preds = outputs["bbox_preds"]
+        cls_preds = outputs["cls_preds"]
+        B = bbox_preds[0].shape[0]
+        device = bbox_preds[0].device
+        reg_max = 16
+        strides = (8, 16, 32)
+        strides = strides[: len(bbox_preds)]
+
+        feat_shapes = [(bp.shape[2], bp.shape[3]) for bp in bbox_preds]
+        anchor_points, stride_tensor = make_anchors(feat_shapes, strides, 0.5)
+        anchor_points = anchor_points.to(device)
+        stride_tensor = stride_tensor.to(device)
+
+        all_bbox = []
+        all_cls = []
+        nc = cls_preds[0].shape[1]
+
+        for i, (bp, cp) in enumerate(zip(bbox_preds, cls_preds)):
+            _, _, H, W = bp.shape
+            n = H * W
+            bp_flat = bp.view(B, 4 * reg_max, n).permute(0, 2, 1).contiguous()
+            cp_flat = cp.view(B, nc, n).permute(0, 2, 1).contiguous()
+            all_bbox.append(bp_flat)
+            all_cls.append(cp_flat)
+
+        flat_bbox = torch.cat(all_bbox, dim=1)  # (B, N_total, 4*reg_max)
+        flat_cls = torch.cat(all_cls, dim=1)  # (B, N_total, nc)
+        N_total = flat_bbox.shape[1]
+
+        # DFL decode
+        pred_distri = flat_bbox.view(B, N_total * 4, reg_max).softmax(dim=-1)
+        proj = torch.arange(reg_max, dtype=torch.float32, device=device)
+        pred_dist = (pred_distri * proj).sum(dim=-1).view(B, N_total, 4)
+        # Scale DFL distances from feature-map space to pixel space
+        pred_dist = pred_dist * stride_tensor.view(1, -1, 1)
+        decoded_boxes = dist2bbox(pred_dist, anchor_points, xywh=False)  # (B, N, 4) xyxy
+        cls_scores = flat_cls.sigmoid()  # (B, N, nc)
+
+        results = []
+        for b_idx in range(B):
+            boxes = decoded_boxes[b_idx].cpu().numpy()
+            scores_all = cls_scores[b_idx].cpu().numpy()  # (N, nc)
+            # Take max confidence and corresponding class
+            max_scores = scores_all.max(axis=1)  # (N,)
+            max_labels = scores_all.argmax(axis=1)  # (N,)
+
+            # Top-k by score (max 300)
+            k = min(300, len(max_scores))
+            if k > 0:
+                topk_idx = np.argpartition(max_scores, -k)[-k:]
+                topk_idx = topk_idx[np.argsort(max_scores[topk_idx])[::-1]]
             else:
-                precision = 0.0
-            if tp + fn > 0:
-                recall = tp / (tp + fn)
+                topk_idx = np.array([], dtype=np.int64)
+
+            results.append((
+                boxes[topk_idx].astype(np.float32),
+                max_scores[topk_idx].astype(np.float32),
+                max_labels[topk_idx].astype(np.int64),
+            ))
+
+        return results
+
+    def _decode_v5_predictions(
+        self, outputs: Dict[str, Any], H_img: int, W_img: int
+    ) -> List[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        """Decode DetectionHead (YOLOv5-style anchor-based) predictions."""
+        predictions = outputs["predictions"]
+        if not isinstance(predictions, list) or len(predictions) == 0:
+            return [
+                (np.zeros((0, 4), dtype=np.float32),
+                 np.zeros((0,), dtype=np.float32),
+                 np.zeros((0,), dtype=np.int64))
+            ]
+
+        B = predictions[0].shape[0]
+        device = predictions[0].device
+        num_scales = len(predictions)
+        strides = (8, 16, 32)[-num_scales:] if num_scales <= 3 else [8, 16, 32]
+
+        all_decoded_boxes = []
+        all_decoded_scores = []
+        all_decoded_labels = []
+
+        for scale_idx, pred in enumerate(predictions):
+            # pred: (B, na, 5+nc, H, W)
+            _, na, no, H, W = pred.shape
+            nc = no - 5
+            stride = strides[scale_idx]
+
+            # Build grid
+            gy, gx = torch.meshgrid(
+                torch.arange(H, device=device, dtype=torch.float32),
+                torch.arange(W, device=device, dtype=torch.float32),
+                indexing="ij",
+            )
+            grid_x = gx.view(1, 1, H, W).expand(B, na, -1, -1)
+            grid_y = gy.view(1, 1, H, W).expand(B, na, -1, -1)
+
+            # Decode boxes (only anchor 0 as in loss)
+            a = 0
+            tx = pred[:, a, 0, :, :]  # (B, H, W)
+            ty = pred[:, a, 1, :, :]
+            tw = pred[:, a, 2, :, :]
+            th = pred[:, a, 3, :, :]
+            obj = pred[:, a, 4, :, :]  # (B, H, W)
+            cls_logits = pred[:, a, 5:, :, :]  # (B, nc, H, W)
+
+            cx = (tx.sigmoid() + grid_x[:, 0, :, :]) * stride
+            cy = (ty.sigmoid() + grid_y[:, 0, :, :]) * stride
+            bw_h = tw * stride
+            bh_h = th * stride
+
+            # xywh → xyxy
+            x1 = cx - bw_h / 2
+            y1 = cy - bh_h / 2
+            x2 = cx + bw_h / 2
+            y2 = cy + bh_h / 2
+
+            boxes = torch.stack([x1, y1, x2, y2], dim=-1)  # (B, H, W, 4)
+            scores = obj.sigmoid() * cls_logits.sigmoid().max(dim=1).values  # (B, H, W)
+            labels = cls_logits.sigmoid().argmax(dim=1)  # (B, H, W)
+
+            all_decoded_boxes.append(boxes.view(B, -1, 4))
+            all_decoded_scores.append(scores.view(B, -1))
+            all_decoded_labels.append(labels.view(B, -1))
+
+        # Concatenate all scales
+        cat_boxes = torch.cat(all_decoded_boxes, dim=1)  # (B, N, 4)
+        cat_scores = torch.cat(all_decoded_scores, dim=1)  # (B, N)
+        cat_labels = torch.cat(all_decoded_labels, dim=1)  # (B, N)
+
+        results = []
+        for b_idx in range(B):
+            boxes_np = cat_boxes[b_idx].cpu().numpy()
+            scores_np = cat_scores[b_idx].cpu().numpy()
+            labels_np = cat_labels[b_idx].cpu().numpy()
+
+            # Top-k by score (max 300)
+            k = min(300, len(scores_np))
+            if k > 0:
+                topk_idx = np.argpartition(scores_np, -k)[-k:]
+                topk_idx = topk_idx[np.argsort(scores_np[topk_idx])[::-1]]
             else:
-                recall = 0.0
-            # AP approximated by precision * recall
-            aps.append(precision * recall)
-        return np.mean(aps) if aps else 0.0
+                topk_idx = np.array([], dtype=np.int64)
+
+            results.append((
+                boxes_np[topk_idx].astype(np.float32),
+                scores_np[topk_idx].astype(np.float32),
+                labels_np[topk_idx].astype(np.int64),
+            ))
+
+        return results
 
     def count_params(self, only_trainable: bool = False) -> int:
         """Count model parameters.
@@ -209,7 +419,9 @@ class Evaluator:
             "=" * 50,
             "",
             f"  Accuracy:        {metrics.get('accuracy', 0):.4f}",
-            f"  mAP:             {metrics.get('map', 0):.4f}",
+            f"  mAP@0.5:0.95:    {metrics.get('map', 0):.4f}",
+            f"  mAP@0.5:         {metrics.get('map50', 0):.4f}",
+            f"  mAP@0.75:        {metrics.get('map75', 0):.4f}",
             f"  FPS:             {metrics.get('fps', 0):.2f}",
             f"  Inference Time:  {metrics.get('inference_time_ms', 0):.2f} ms",
             f"  Total Params:    {metrics.get('num_params', 0):,}",

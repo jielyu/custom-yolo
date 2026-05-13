@@ -36,8 +36,11 @@ data:
           std: [0.229, 0.224, 0.225]
 
 training:
-  epochs: 50
+  epochs: 5
   lr: 0.001
   device: "cuda"
   save_dir: "./checkpoints/yolov12n_coco"
   early_stopping_patience: 10
+
+evaluation:
+  num_classes: 80

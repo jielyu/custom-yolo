@@ -23,6 +23,8 @@ class TestEvaluator:
         assert isinstance(metrics, dict)
         assert "accuracy" in metrics
         assert "map" in metrics
+        assert "map50" in metrics
+        assert "map75" in metrics
         assert "fps" in metrics
         assert "inference_time_ms" in metrics
         assert "num_params" in metrics
@@ -87,7 +89,8 @@ class TestEvaluator:
         evaluator = Evaluator(model, device="cpu")
         metrics = evaluator.evaluate(val_loader, num_classes=5)
 
-        required_keys = ["accuracy", "map", "fps", "inference_time_ms",
-                         "num_params", "trainable_params", "flops", "report"]
+        required_keys = ["accuracy", "map", "map50", "map75", "fps",
+                         "inference_time_ms", "num_params", "trainable_params",
+                         "flops", "report"]
         for key in required_keys:
             assert key in metrics, f"Missing key: {key}"
