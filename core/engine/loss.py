@@ -166,7 +166,7 @@ class DFLoss(nn.Module):
         Returns:
             Scalar loss if reduction='sum', else (*, 1) per-anchor loss.
         """
-        target = target.clamp(0, self.reg_max - 0.01)
+        target = target.clamp(0, self.reg_max - 1 - 0.01)
         tl = target.floor().long()  # target left
         tr = tl + 1                 # target right
         tr = tr.clamp(max=self.reg_max - 1)
@@ -259,7 +259,7 @@ class TaskAlignedAssigner:
     Top-k candidates per GT are selected and dynamically filtered.
     """
 
-    def __init__(self, topk=10, num_classes=80, alpha=0.5, beta=6.0):
+    def __init__(self, topk=13, num_classes=80, alpha=1.0, beta=6.0):
         self.topk = topk
         self.num_classes = num_classes
         self.alpha = alpha
@@ -342,14 +342,15 @@ class TaskAlignedAssigner:
                     pos_mask[:, idx] = False
                     pos_mask[keep, idx] = True
 
-            # Build targets
+            # Build targets with soft IoU-based scores (matches official)
             for gt_idx in range(num_gt):
                 matched = pos_mask[gt_idx]
                 if not matched.any():
                     continue
                 target_labels[b, matched] = gt_cls[gt_idx]
                 target_bboxes[b, matched] = gt_bbox[gt_idx]
-                target_scores[b, matched, gt_cls[gt_idx]] = 1.0
+                # Soft label: use IoU as target score (not hard 1.0)
+                target_scores[b, matched, gt_cls[gt_idx]] = iou[gt_idx, matched]
                 fg_mask[b, matched] = True
 
         return target_labels, target_bboxes, target_scores, fg_mask
@@ -401,7 +402,7 @@ class v8DetectionLoss:
 
         # TaskAlignedAssigner
         self.assigner = TaskAlignedAssigner(
-            topk=10, num_classes=num_classes, alpha=0.5, beta=6.0
+            topk=13, num_classes=num_classes, alpha=1.0, beta=6.0
         )
 
     def forward(self, predictions, targets):
@@ -470,10 +471,10 @@ class v8DetectionLoss:
         )
 
         # Normalization: sum of target_scores (matches official, not fg_mask count)
-        target_scores_sum = max(target_scores.sum(), 1)
+        target_scores_sum = target_scores.sum().clamp(min=1)
 
         # --- Box + DFL loss via BboxLoss module ---
-        # DFL targets must be in grid units [0, reg_max-1]
+        # DFL targets must be in grid units [0, reg_max-1-0.01]
         target_ltrb = bbox2dist(
             anchor_points_grid,
             target_bboxes / stride_tensor.view(1, -1, 1),  # pixel → grid
@@ -495,7 +496,7 @@ class v8DetectionLoss:
         # Weighted total (gains from self.hyp, matching official API)
         total_loss = (self.hyp.box * loss_iou +
                       self.hyp.cls * cls_loss +
-                      self.hyp.dfl * loss_dfl)
+                      self.hyp.dfl * loss_dfl) * batch_size
 
         return total_loss
 

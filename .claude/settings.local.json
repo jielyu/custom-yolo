@@ -3,7 +3,9 @@
     "allow": [
       "Bash(uv:*)",
       "WebFetch(domain:raw.githubusercontent.com)",
-      "Bash(source:*)"
+      "Bash(source:*)",
+      "Bash(.venv/bin/python:*)",
+      "Bash(.venv/bin/pip show:*)"
     ]
   }
 }

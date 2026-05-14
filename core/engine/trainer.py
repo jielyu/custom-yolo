@@ -123,6 +123,10 @@ class Trainer:
                 predictions = self.model(image)
                 loss = self.loss_fn(predictions, targets)
             self.scaler.scale(loss).backward()
+            # Gradient clipping (matches official ultralytics)
+            if use_amp:
+                self.scaler.unscale_(self.optimizer)
+            torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=10.0)
             self.scaler.step(self.optimizer)
             self.scaler.update()
 

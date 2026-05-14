@@ -65,6 +65,7 @@ def compute_coco_map(
         coco_eval = COCOeval(gt_dataset, pred_dataset, "bbox")
         coco_eval.evaluate()
         coco_eval.accumulate()
+        coco_eval.summarize()
 
         stats = coco_eval.stats  # 12-element array
 
@@ -143,7 +144,7 @@ def _build_coco_ground_truth(
 
     images = []
     annotations = []
-    ann_id = 0
+    ann_id = 1
 
     for img_id, (boxes, labels) in enumerate(zip(gt_boxes, gt_labels)):
         images.append({
