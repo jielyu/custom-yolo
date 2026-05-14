@@ -110,22 +110,30 @@ class ModelAssembler:
     def from_config(config: Dict[str, Any]) -> YOLOModel:
         """Build a complete YOLO model from configuration.
 
-        Expected config structure:
-            model:
-              input_channels: 3
-              backbone:
-                type: "CSPDarknet"
-                params:
-                  base_width: 8
-                  base_depth: 1
-              neck:
-                type: "FPN"
-                params:
-                  out_channels: 128
-              head:
-                type: "DetectionHead"
-                params:
-                  num_classes: 10
+        Supports two modes:
+        1. Official YAML mode (recommended for v8/v10/v11/v12):
+           model:
+             official_yaml: "configs/official/v8/yolov8.yaml"
+             input_channels: 3
+             num_classes: 80
+             scale: "n"
+
+        2. Legacy three-section mode:
+           model:
+             input_channels: 3
+             backbone:
+               type: "CSPDarknet"
+               params:
+                 base_width: 8
+                 base_depth: 1
+             neck:
+               type: "FPN"
+               params:
+                 out_channels: 128
+             head:
+               type: "DetectionHead"
+               params:
+                 num_classes: 10
 
         Args:
             config: Full configuration dict with 'model' section.
@@ -134,6 +142,18 @@ class ModelAssembler:
             YOLOModel instance.
         """
         model_config = config["model"]
+
+        # Official YAML mode: use OfficialModelParser
+        if "official_yaml" in model_config:
+            from core.model.parser import build_model_from_official
+            return build_model_from_official(
+                yaml_path=model_config["official_yaml"],
+                num_classes=model_config.get("num_classes", 80),
+                input_channels=model_config.get("input_channels", 3),
+                scale=model_config.get("scale", "n"),
+            )
+
+        # Legacy mode: three-section config
         input_channels = model_config.get("input_channels", 3)
 
         # Build backbone

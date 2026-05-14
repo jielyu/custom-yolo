@@ -81,7 +81,10 @@ class NormalizeAug(BaseAugmentation):
                 mean, std = self.mean, self.std
             data["image"] = (image - mean) / std
         else:
-            data["image"] = (image - np.array(self.mean)) / np.array(self.std)
+            # HWC numpy array: reshape mean/std to (1, 1, 3) for broadcasting
+            mean = np.array(self.mean).reshape(-1)
+            std = np.array(self.std).reshape(-1)
+            data["image"] = (image - mean) / std
         return data
 
 
