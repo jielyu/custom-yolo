@@ -1,7 +1,9 @@
 {
   "permissions": {
     "allow": [
-      "Bash(uv:*)"
+      "Bash(uv:*)",
+      "WebFetch(domain:raw.githubusercontent.com)",
+      "Bash(source:*)"
     ]
   }
 }

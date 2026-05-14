@@ -1,5 +1,6 @@
 """YOLOv10 NMS-free dual-branch detection head."""
 
+import math
 import torch
 import torch.nn as nn
 
@@ -64,6 +65,20 @@ class YOLOv10DetectHead(nn.Module):
             )
             for in_ch in in_channels_list
         ])
+
+        self._initialize_biases()
+
+    def _initialize_biases(self):
+        """Initialize classification biases to favor background.
+
+        Matches official YOLO init: cls bias = log(1 / (nc - 1)),
+        which gives initial sigmoid output ≈ 1/nc, heavily biased toward background.
+        """
+        bias_init = math.log(1 / max(self.num_classes - 1, 1))
+        for cls_seq in self.one2many_cls:
+            nn.init.constant_(cls_seq[-1].bias, bias_init)
+        for cls_seq in self.one2one_cls:
+            nn.init.constant_(cls_seq[-1].bias, bias_init)
 
     def forward(self, features, use_one2one: bool = False):
         """Predict boxes and class scores from both branches.

@@ -359,10 +359,10 @@ class EvaluationCallback(Callback):
 
         pred_distri = flat_bbox.view(B, N_total * 4, reg_max).softmax(dim=-1)
         proj = torch.arange(reg_max, dtype=torch.float32, device=device)
-        pred_dist = (pred_distri * proj).sum(dim=-1).view(B, N_total, 4)
-        # Scale DFL distances from feature-map space to pixel space
-        pred_dist = pred_dist * stride_tensor.view(1, -1, 1)
-        decoded_boxes = dist2bbox_fn(pred_dist, anchor_points, xywh=False)
+        pred_dist = (pred_distri * proj).sum(dim=-1).view(B, N_total, 4)  # grid units
+        # decode in grid space, then scale to pixel coords
+        decoded_boxes = dist2bbox_fn(pred_dist, anchor_points, xywh=False) \
+            * stride_tensor.view(1, -1, 1)  # (B, N, 4) xyxy pixel
         cls_scores = flat_cls.sigmoid()
 
         results = []

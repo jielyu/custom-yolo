@@ -76,9 +76,10 @@ def bbox_iou(box1, box2, xywh=True, GIoU=False, DIoU=False, CIoU=False, eps=1e-7
 # ---------------------------------------------------------------------------
 
 def make_anchors(feats, strides, grid_cell_offset=0.5):
-    """Generate anchor points (grid cell centers) from feature maps.
+    """Generate anchor points in grid-cell coordinates (no stride scaling).
 
-    Matches official ultralytics make_anchors.
+    Matches official ultralytics make_anchors: returns grid coords [0..W-1, 0..H-1].
+    For pixel coords, multiply by stride_tensor.
 
     Args:
         feats: list of feature map shapes [(H, W), ...]
@@ -86,7 +87,7 @@ def make_anchors(feats, strides, grid_cell_offset=0.5):
         grid_cell_offset: offset for anchor points (0.5 = cell center)
 
     Returns:
-        anchor_points: (N_total, 2) tensor of (x, y) coords
+        anchor_points: (N_total, 2) tensor of (x, y) coords (grid units)
         stride_tensor: (N_total, 1) tensor of stride values
     """
     anchor_points, stride_tensor = [], []
@@ -95,7 +96,7 @@ def make_anchors(feats, strides, grid_cell_offset=0.5):
         sy = torch.arange(h, dtype=torch.float32) + grid_cell_offset
         sx = torch.arange(w, dtype=torch.float32) + grid_cell_offset
         sy, sx = torch.meshgrid(sy, sx, indexing='ij')
-        anchor_points.append(torch.stack([sx.reshape(-1), sy.reshape(-1)], dim=-1) * stride)
+        anchor_points.append(torch.stack([sx.reshape(-1), sy.reshape(-1)], dim=-1))
         stride_tensor.append(torch.full((h * w, 1), stride, dtype=torch.float32))
     return torch.cat(anchor_points), torch.cat(stride_tensor)
 
@@ -153,22 +154,24 @@ class DFLoss(nn.Module):
         super().__init__()
         self.reg_max = reg_max
 
-    def forward(self, pred_dist, target):
+    def forward(self, pred_dist, target, reduction='sum'):
         """Compute DFL loss.
 
         Args:
-            pred_dist: (B, N, 4, reg_max) predicted distribution
-            target: (B, N, 4) continuous target distances [0, reg_max-eps]
+            pred_dist: (*, reg_max) predicted distribution
+            target: (*, 1) or (*,) continuous target distances [0, reg_max-eps]
+            reduction: 'sum' (default) returns scalar; 'none' returns per-anchor
+                       loss averaged over the 4 box edges (matches official).
 
         Returns:
-            scalar loss (summed, to be normalized by caller)
+            Scalar loss if reduction='sum', else (*, 1) per-anchor loss.
         """
         target = target.clamp(0, self.reg_max - 0.01)
         tl = target.floor().long()  # target left
-        tr = target.ceil().long()   # target right
+        tr = tl + 1                 # target right
         tr = tr.clamp(max=self.reg_max - 1)
         wl = tr - target  # weight left
-        wr = target - tl  # weight right
+        wr = 1 - wl       # weight right
 
         # Cross-entropy on both sides, weighted
         loss_left = F.cross_entropy(
@@ -180,7 +183,67 @@ class DFLoss(nn.Module):
             tr.view(-1), reduction='none'
         ).view(tr.shape) * wr
 
-        return (loss_left + loss_right).sum()
+        loss = loss_left + loss_right
+        if reduction == 'sum':
+            return loss.sum()
+        # Per-anchor: mean over the last dim (4 box edges) + keepdim
+        return loss.mean(-1, keepdim=True)
+
+
+# ---------------------------------------------------------------------------
+#  BboxLoss (matching official ultralytics BboxLoss)
+# ---------------------------------------------------------------------------
+
+class BboxLoss(nn.Module):
+    """Bbox + DFL loss module with per-anchor IoU weighting.
+
+    Matches the official Ultralytics BboxLoss module:
+      - CIoU box loss weighted by target_scores
+      - DFL loss weighted by target_scores
+      - Normalized by target_scores_sum (not fg_mask count)
+    """
+
+    def __init__(self, reg_max=16):
+        super().__init__()
+        self.reg_max = reg_max
+        self.dfl = DFLoss(reg_max=reg_max)
+
+    def forward(self, pred_dist, pred_bboxes, anchor_points, target_bboxes,
+                target_scores, target_scores_sum, fg_mask, target_ltrb=None):
+        """Compute weighted box + DFL losses.
+
+        Args:
+            pred_dist: (B, N, 4, reg_max) predicted DFL distributions (after softmax)
+            pred_bboxes: (B, N, 4) decoded boxes xyxy (pixel coords)
+            anchor_points: (N, 2) anchor points (pixel coords for IoU)
+            target_bboxes: (B, N, 4) assigned GT boxes xyxy (pixel coords)
+            target_scores: (B, N, nc) soft one-hot scores
+            target_scores_sum: scalar tensor, sum of target_scores
+            fg_mask: (B, N) bool foreground mask
+            target_ltrb: (B, N, 4) optional pre-computed DFL targets in grid units
+
+        Returns:
+            (loss_iou, loss_dfl) tuple of scalars
+        """
+        # Per-anchor weight: sum of class scores per anchor (B, N) → (N_fg, 1)
+        weight = target_scores.sum(-1)[fg_mask].unsqueeze(-1)
+
+        # IoU loss (CIoU) — all pixel coords
+        iou = bbox_iou(pred_bboxes[fg_mask], target_bboxes[fg_mask],
+                       xywh=False, CIoU=True)
+        loss_iou = ((1.0 - iou) * weight).sum() / target_scores_sum
+
+        # DFL loss (reduction='none' for per-anchor weighting)
+        if target_ltrb is None:
+            target_ltrb = bbox2dist(anchor_points, target_bboxes, self.reg_max - 1)
+        loss_dfl = self.dfl(
+            pred_dist[fg_mask].view(-1, self.reg_max),
+            target_ltrb[fg_mask],
+            reduction='none'
+        ) * weight
+        loss_dfl = loss_dfl.sum() / target_scores_sum
+
+        return loss_iou, loss_dfl
 
 
 # ---------------------------------------------------------------------------
@@ -196,7 +259,7 @@ class TaskAlignedAssigner:
     Top-k candidates per GT are selected and dynamically filtered.
     """
 
-    def __init__(self, topk=13, num_classes=80, alpha=1.0, beta=6.0):
+    def __init__(self, topk=10, num_classes=80, alpha=0.5, beta=6.0):
         self.topk = topk
         self.num_classes = num_classes
         self.alpha = alpha
@@ -239,6 +302,11 @@ class TaskAlignedAssigner:
             num_gt = valid.sum().item()
             gt_bbox = gt_bboxes[b, :num_gt]  # (num_gt, 4)
             gt_cls = gt_labels[b, :num_gt]    # (num_gt,)
+            # Safety: ensure consistent GT counts (bboxes/labels may differ
+            # if augmentation filters one but not the other)
+            num_gt = min(gt_bbox.shape[0], gt_cls.shape[0])
+            gt_bbox = gt_bbox[:num_gt]
+            gt_cls = gt_cls[:num_gt]
 
             # Compute pairwise IoU: (num_gt, N)
             pd_box = pd_bboxes[b]  # (N, 4)
@@ -323,13 +391,17 @@ class v8DetectionLoss:
         self.cls_gain = 0.5    # cls loss gain
         self.dfl_gain = 1.5    # DFL loss gain
 
+        # Official-style hyp namespace (API compat with ultralytics)
+        self.hyp = type('LossHyp', (), {'box': 7.5, 'cls': 0.5, 'dfl': 1.5})()
+
         # Loss modules
         self.bce = nn.BCEWithLogitsLoss(reduction='none')
         self.dfl_loss = DFLoss(reg_max=reg_max)
+        self.bbox_loss = BboxLoss(reg_max=reg_max)
 
         # TaskAlignedAssigner
         self.assigner = TaskAlignedAssigner(
-            topk=13, num_classes=num_classes, alpha=1.0, beta=6.0
+            topk=10, num_classes=num_classes, alpha=0.5, beta=6.0
         )
 
     def forward(self, predictions, targets):
@@ -366,66 +438,64 @@ class v8DetectionLoss:
         bbox_pred = torch.cat(all_bbox_preds, dim=1)   # (B, N_total, 4*reg_max)
         cls_score = torch.cat(all_cls_scores, dim=1)    # (B, N_total, nc)
 
-        # Generate anchor points
-        anchor_points, stride_tensor = make_anchors(feat_shapes, self.strides, 0.5)
-        anchor_points = anchor_points.to(device)
+        # Generate anchor points (grid coords, no stride scaling)
+        anchor_points_grid, stride_tensor = make_anchors(feat_shapes, self.strides, 0.5)
+        anchor_points_grid = anchor_points_grid.to(device)
         stride_tensor = stride_tensor.to(device)
+        # Pixel coords for IoU computations
+        anchor_points_pixel = anchor_points_grid * stride_tensor.view(-1, 1)
 
         # Decode bboxes: DFL distribution → xyxy
+        # pred_dist is in grid units [0, reg_max-1]
         # Reshape: (B, N, 4*reg_max) → (B, N*4, reg_max) for softmax
         n_total = bbox_pred.shape[1]
         pred_distri = bbox_pred.view(batch_size, n_total * 4, self.reg_max)
         pred_distri = pred_distri.softmax(dim=-1)
         proj = torch.arange(self.reg_max, dtype=torch.float32, device=device)
-        pred_dist = (pred_distri * proj).sum(dim=-1)  # (B, N_total*4)
-        pred_dist = pred_dist.view(batch_size, n_total, 4)  # (B, N_total, 4)
-        decoded_boxes = dist2bbox(pred_dist, anchor_points, xywh=False)  # (B, N_total, 4)
+        pred_dist = (pred_distri * proj).sum(dim=-1)  # (B, N_total*4) grid units
+        pred_dist = pred_dist.view(batch_size, n_total, 4)  # (B, N_total, 4) grid
+        # Decode in grid space, then scale to pixel coords for IoU
+        decoded_boxes = dist2bbox(pred_dist, anchor_points_grid, xywh=False) \
+            * stride_tensor.view(1, -1, 1)  # (B, N_total, 4) pixel
 
-        # Prepare GT targets
-        gt_bboxes = targets['bboxes']  # (B, max_boxes, 4) xyxy
+        # Prepare GT targets (pixel coords)
+        gt_bboxes = targets['bboxes']  # (B, max_boxes, 4) xyxy pixel
         gt_labels = targets['labels']  # (B, max_boxes,)
         mask_gt = gt_labels >= 0       # (B, max_boxes,) valid GT mask
 
-        # TaskAlignedAssigner
+        # TaskAlignedAssigner (all pixel coords)
         target_labels, target_bboxes, target_scores, fg_mask = self.assigner(
-            cls_score.sigmoid(), decoded_boxes, anchor_points,
+            cls_score.sigmoid(), decoded_boxes, anchor_points_pixel,
             gt_labels, gt_bboxes, mask_gt
         )
 
-        num_pos = max(fg_mask.sum(), 1)
+        # Normalization: sum of target_scores (matches official, not fg_mask count)
+        target_scores_sum = max(target_scores.sum(), 1)
 
-        # --- Box loss (CIoU) ---
-        if fg_mask.any():
-            pred_pos = decoded_boxes.view(-1, 4)[fg_mask.view(-1)]
-            target_pos = target_bboxes.view(-1, 4)[fg_mask.view(-1)]
-            iou = bbox_iou(pred_pos, target_pos, xywh=False, CIoU=True).squeeze(-1)
-            box_loss = (1.0 - iou).sum() / num_pos
-        else:
-            box_loss = torch.tensor(0.0, device=device)
-
-        # --- DFL loss ---
-        if fg_mask.any():
-            # Encode target boxes → DFL distance targets
-            target_dist = bbox2dist(anchor_points, target_bboxes, self.reg_max)
-            # pred_distri: reshape to (B, N_total, 4, reg_max)
-            pred_distri_4d = pred_distri.view(batch_size, n_total, 4, self.reg_max)
-            dfl_loss = self.dfl_loss(
-                pred_distri_4d[fg_mask],
-                target_dist[fg_mask]
-            ) / num_pos
-        else:
-            dfl_loss = torch.tensor(0.0, device=device)
+        # --- Box + DFL loss via BboxLoss module ---
+        # DFL targets must be in grid units [0, reg_max-1]
+        target_ltrb = bbox2dist(
+            anchor_points_grid,
+            target_bboxes / stride_tensor.view(1, -1, 1),  # pixel → grid
+            self.reg_max - 1
+        )
+        pred_distri_4d = pred_distri.view(batch_size, n_total, 4, self.reg_max)
+        loss_iou, loss_dfl = self.bbox_loss(
+            pred_distri_4d, decoded_boxes, anchor_points_pixel,
+            target_bboxes, target_scores, target_scores_sum, fg_mask,
+            target_ltrb
+        )
 
         # --- Class loss (BCE) ---
         cls_loss = self.bce(
             cls_score.view(-1, self.num_classes),
             target_scores.view(-1, self.num_classes)
-        ).sum(-1).sum() / num_pos
+        ).sum(-1).sum() / target_scores_sum
 
-        # Weighted total
-        total_loss = (self.box_gain * box_loss +
-                      self.cls_gain * cls_loss +
-                      self.dfl_gain * dfl_loss) * batch_size
+        # Weighted total (gains from self.hyp, matching official API)
+        total_loss = (self.hyp.box * loss_iou +
+                      self.hyp.cls * cls_loss +
+                      self.hyp.dfl * loss_dfl)
 
         return total_loss
 

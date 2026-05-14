@@ -6,6 +6,7 @@ from typing import Dict, Any, Optional, List, Tuple
 
 import torch
 import numpy as np
+import cv2
 from torch.utils.data import Dataset
 
 
@@ -59,30 +60,29 @@ class COCODataset(Dataset):
     def __len__(self) -> int:
         return len(self.image_paths)
 
-    def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
+    def __getitem__(self, idx: int) -> Dict[str, Any]:
         rel_path = self.image_paths[idx]
         img_path = os.path.join(self.data_root, rel_path)
         # Label: replace "images" with "labels" and ".jpg" with ".txt"
         label_rel = rel_path.replace("images", "labels").replace(".jpg", ".txt").replace(".png", ".txt")
         label_path = os.path.join(self.data_root, label_rel)
 
-        # Load image
+        # Load image as BGR numpy for augmentation pipeline
         try:
-            from PIL import Image
-            pil_img = Image.open(img_path).convert("RGB")
+            img = cv2.imread(img_path)
+            if img is None:
+                raise FileNotFoundError
         except Exception:
-            # If image missing, return empty sample
-            _, H, W = self.image_size[0], self.image_size[1]
-            del H  # unused
             return {
-                "image": torch.zeros(3, self.image_size[0], self.image_size[1]),
-                "bboxes": torch.zeros(0, 4),
-                "labels": torch.zeros(0, dtype=torch.long),
+                "image": np.zeros((self.image_size[0], self.image_size[1], 3), dtype=np.uint8),
+                "bboxes": np.zeros((0, 4), dtype=np.float32),
+                "labels": np.zeros((0,), dtype=np.int64),
             }
 
         # Load labels (YOLO format: class_id cx cy w h, normalized)
         bboxes = []
         labels = []
+        img_h, img_w = img.shape[:2]
         if os.path.exists(label_path):
             with open(label_path, "r") as f:
                 for line in f:
@@ -91,8 +91,6 @@ class COCODataset(Dataset):
                         continue
                     cls_id = int(parts[0])
                     cx, cy, w, h = map(float, parts[1:5])
-                    # Convert normalized cxcywh -> xyxy
-                    img_w, img_h = pil_img.size
                     x1 = (cx - w / 2) * img_w
                     y1 = (cy - h / 2) * img_h
                     x2 = (cx + w / 2) * img_w
@@ -100,13 +98,10 @@ class COCODataset(Dataset):
                     bboxes.append([x1, y1, x2, y2])
                     labels.append(cls_id)
 
-        # Convert to tensors
-        image_tensor = torch.from_numpy(np.array(pil_img)).permute(2, 0, 1).float() / 255.0
-
         data = {
-            "image": image_tensor,
-            "bboxes": torch.tensor(bboxes, dtype=torch.float32) if bboxes else torch.zeros(0, 4),
-            "labels": torch.tensor(labels, dtype=torch.long) if labels else torch.zeros(0, dtype=torch.long),
+            "image": img,  # (H, W, 3) uint8 BGR
+            "bboxes": np.array(bboxes, dtype=np.float32) if bboxes else np.zeros((0, 4), dtype=np.float32),
+            "labels": np.array(labels, dtype=np.int64) if labels else np.zeros((0,), dtype=np.int64),
         }
 
         if self.transform:

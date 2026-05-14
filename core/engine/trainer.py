@@ -5,6 +5,7 @@ import time
 
 import torch
 import torch.nn as nn
+from torch.amp import GradScaler, autocast
 from tqdm import tqdm
 
 from core.engine.callbacks import Callback, CallbackList, ModelCheckpoint, EarlyStopping, EvaluationCallback
@@ -36,7 +37,20 @@ class Trainer:
         self.lr = lr
         self.device = torch.device(device if torch.cuda.is_available() else "cpu")
 
-        self.optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
+        # Separate params: weights (with decay), biases/norm (no decay)
+        pg0, pg1 = [], []
+        for k, v in model.named_parameters():
+            if not v.requires_grad:
+                continue
+            if '.bn.' in k or v.ndim < 2:
+                pg1.append(v)  # biases & BN: no weight decay
+            else:
+                pg0.append(v)  # conv/linear weights
+
+        param_groups = [{'params': pg0, 'lr': lr, 'momentum': 0.937, 'weight_decay': 5e-4, 'nesterov': True}]
+        if pg1:
+            param_groups.append({'params': pg1, 'lr': lr, 'momentum': 0.937, 'weight_decay': 0.0, 'nesterov': True})
+        self.optimizer = torch.optim.SGD(param_groups)
         self.loss_fn = loss_fn or detection_loss
 
         self.callbacks = CallbackList(callbacks or [
@@ -51,6 +65,7 @@ class Trainer:
         self.history: Dict[str, List[float]] = {}
 
         self.model.to(self.device)
+        self.scaler = GradScaler()
 
     def fit(self) -> Dict[str, List[float]]:
         """Run the full training loop.
@@ -93,20 +108,23 @@ class Trainer:
         epoch_loss = 0.0
         num_batches = 0
 
+        use_amp = self.device.type == "cuda"
         pbar = tqdm(self.train_loader, desc=f"Epoch {self.current_epoch}/{self.epochs} [Train]")
         for batch in pbar:
             # Move data to device
-            batch = {k: v.to(self.device) if isinstance(v, torch.Tensor) else v
+            batch = {k: v.to(self.device, non_blocking=True) if isinstance(v, torch.Tensor) else v
                      for k, v in batch.items()}
 
             image = batch["image"]
             targets = {"bboxes": batch.get("bboxes"), "labels": batch.get("labels")}
 
-            self.optimizer.zero_grad()
-            predictions = self.model(image)
-            loss = self.loss_fn(predictions, targets)
-            loss.backward()
-            self.optimizer.step()
+            self.optimizer.zero_grad(set_to_none=True)
+            with autocast(self.device.type, enabled=use_amp):
+                predictions = self.model(image)
+                loss = self.loss_fn(predictions, targets)
+            self.scaler.scale(loss).backward()
+            self.scaler.step(self.optimizer)
+            self.scaler.update()
 
             epoch_loss += loss.item()
             num_batches += 1
