@@ -213,7 +213,8 @@ class BboxLoss(nn.Module):
         """Compute weighted box + DFL losses.
 
         Args:
-            pred_dist: (B, N, 4, reg_max) predicted DFL distributions (after softmax)
+            pred_dist: (B, N, 4, reg_max) predicted DFL logits (RAW — F.cross_entropy
+                       applies log_softmax internally; do NOT pre-softmax)
             pred_bboxes: (B, N, 4) decoded boxes xyxy (pixel coords)
             anchor_points: (N, 2) anchor points (pixel coords for IoU)
             target_bboxes: (B, N, 4) assigned GT boxes xyxy (pixel coords)
@@ -374,18 +375,22 @@ class v8DetectionLoss:
     Uses TaskAlignedAssigner for target assignment.
     """
 
-    def __init__(self, model=None, num_classes=80, reg_max=16, strides=(8, 16, 32)):
+    def __init__(self, model=None, num_classes=80, reg_max=16, strides=(8, 16, 32),
+                 focal_gamma=2.0):
         """
         Args:
             model: Ignored (API compat). Use num_classes instead.
             num_classes: Number of classes.
             reg_max: DFL regression max (16 bins).
             strides: Feature map strides (one per scale).
+            focal_gamma: Focal loss gamma for reducing easy-negative weight.
+                        Set to 0 to disable (standard BCE).
         """
         self.num_classes = num_classes
         self.reg_max = reg_max
         self.strides = strides
         self.num_layers = len(strides)
+        self.focal_gamma = focal_gamma
 
         # Loss gains (official defaults)
         self.box_gain = 7.5    # box loss gain
@@ -448,12 +453,14 @@ class v8DetectionLoss:
 
         # Decode bboxes: DFL distribution → xyxy
         # pred_dist is in grid units [0, reg_max-1]
-        # Reshape: (B, N, 4*reg_max) → (B, N*4, reg_max) for softmax
+        # Reshape: (B, N, 4*reg_max) → (B, N*4, reg_max)
         n_total = bbox_pred.shape[1]
-        pred_distri = bbox_pred.view(batch_size, n_total * 4, self.reg_max)
-        pred_distri = pred_distri.softmax(dim=-1)
+        pred_distri_raw = bbox_pred.view(batch_size, n_total * 4, self.reg_max)
+        # Softmax for bbox decode only (NOT for DFL loss — DFLoss uses F.cross_entropy
+        # which applies log_softmax internally, so it expects raw logits)
+        pred_distri_soft = pred_distri_raw.softmax(dim=-1)
         proj = torch.arange(self.reg_max, dtype=torch.float32, device=device)
-        pred_dist = (pred_distri * proj).sum(dim=-1)  # (B, N_total*4) grid units
+        pred_dist = (pred_distri_soft * proj).sum(dim=-1)  # (B, N_total*4) grid units
         pred_dist = pred_dist.view(batch_size, n_total, 4)  # (B, N_total, 4) grid
         # Decode in grid space, then scale to pixel coords for IoU
         decoded_boxes = dist2bbox(pred_dist, anchor_points_grid, xywh=False) \
@@ -480,18 +487,32 @@ class v8DetectionLoss:
             target_bboxes / stride_tensor.view(1, -1, 1),  # pixel → grid
             self.reg_max - 1
         )
-        pred_distri_4d = pred_distri.view(batch_size, n_total, 4, self.reg_max)
+        # Reshape raw logits to (B, N, 4, reg_max) for DFL loss
+        pred_distri_4d = pred_distri_raw.view(batch_size, n_total, 4, self.reg_max)
         loss_iou, loss_dfl = self.bbox_loss(
             pred_distri_4d, decoded_boxes, anchor_points_pixel,
             target_bboxes, target_scores, target_scores_sum, fg_mask,
             target_ltrb
         )
 
-        # --- Class loss (BCE) ---
-        cls_loss = self.bce(
+        # --- Class loss (BCE with optional focal weighting) ---
+        cls_bce = self.bce(
             cls_score.view(-1, self.num_classes),
             target_scores.view(-1, self.num_classes)
-        ).sum(-1).sum() / target_scores_sum
+        )
+        if self.focal_gamma > 0:
+            # Focal weighting for negative samples only — keeps full gradient
+            # for positive samples so the model can escape a background-only
+            # collapse. For negatives (target=0): weight = sigmoid(x)^gamma.
+            # This down-weights easy negatives (sigmoid << 1) by ~100x at
+            # gamma=2, balancing the positive/negative gradient ratio.
+            pred_prob = cls_score.view(-1, self.num_classes).sigmoid()
+            target_prob = target_scores.view(-1, self.num_classes)
+            # Negative focal: (1 - p^gamma) for target=0, keep 1.0 for target>0
+            focal_weight = target_prob + (1 - target_prob) * pred_prob.pow(self.focal_gamma)
+            cls_loss = (focal_weight * cls_bce).sum(-1).sum() / target_scores_sum
+        else:
+            cls_loss = cls_bce.sum(-1).sum() / target_scores_sum
 
         # Weighted total (gains from self.hyp, matching official API)
         total_loss = (self.hyp.box * loss_iou +
@@ -518,7 +539,8 @@ def detection_loss(predictions, targets):
     if 'bbox_preds' in predictions and 'cls_preds' in predictions:
         # v8/v12 anchor-free head → use official v8 loss
         nc = predictions['cls_preds'][0].shape[1]
-        v8_loss = v8DetectionLoss(num_classes=nc)
+        focal_gamma = predictions.get('focal_gamma', 0.0)
+        v8_loss = v8DetectionLoss(num_classes=nc, focal_gamma=focal_gamma)
         return v8_loss(predictions, targets)
 
     # v5 anchor-based head → use legacy loss

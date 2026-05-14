@@ -9,6 +9,110 @@ import numpy as np
 
 from core.evaluation.metrics import compute_coco_map
 
+
+def _bbox_iou_numpy(box1: np.ndarray, box2: np.ndarray) -> np.ndarray:
+    """Compute pairwise IoU between two boxes (numpy, xyxy format).
+
+    Args:
+        box1: (..., 4)
+        box2: (N, 4)
+
+    Returns:
+        iou: (..., N) float array.
+    """
+    x1 = np.maximum(box1[..., 0:1], box2[..., 0])
+    y1 = np.maximum(box1[..., 1:2], box2[..., 1])
+    x2 = np.minimum(box1[..., 2:3], box2[..., 2])
+    y2 = np.minimum(box1[..., 3:4], box2[..., 3])
+    inter = np.maximum(0, x2 - x1) * np.maximum(0, y2 - y1)
+    area1 = (box1[..., 2] - box1[..., 0]) * (box1[..., 3] - box1[..., 1])
+    area2 = (box2[..., 2] - box2[..., 0]) * (box2[..., 3] - box2[..., 1])
+    union = area1[..., None] + area2 - inter + 1e-7
+    return inter / union
+
+
+def _nms_per_class(
+    boxes: torch.Tensor,
+    scores: torch.Tensor,
+    nc: int,
+    conf_thres: float,
+    iou_thres: float,
+    max_det: int,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Per-class NMS on decoded predictions, matching official ultralytics.
+
+    Args:
+        boxes: (N, 4) tensor xyxy, already clamped to image bounds.
+        scores: (N, nc) tensor, sigmoid already applied.
+        nc: number of classes.
+        conf_thres: confidence threshold per class.
+        iou_thres: IoU threshold for NMS.
+        max_det: maximum detections per image.
+
+    Returns:
+        boxes_np: (M, 4) numpy xyxy.
+        scores_np: (M,) numpy float.
+        labels_np: (M,) numpy int.
+    """
+    boxes_np = boxes.detach().cpu().numpy()
+    scores_all = scores.detach().cpu().numpy()
+
+    all_boxes = []
+    all_scores = []
+    all_labels = []
+
+    for c in range(nc):
+        cls_scores = scores_all[:, c]
+        mask = cls_scores > conf_thres
+        if not mask.any():
+            continue
+
+        cls_boxes = boxes_np[mask]
+        cls_scores_f = cls_scores[mask]
+
+        # Sort descending by score
+        order = np.argsort(cls_scores_f)[::-1]
+        cls_boxes = cls_boxes[order]
+        cls_scores_f = cls_scores_f[order]
+
+        # NMS: greedily keep highest-score box, suppress overlaps
+        keep = []
+        suppressed = np.zeros(len(cls_boxes), dtype=bool)
+        for i in range(len(cls_boxes)):
+            if suppressed[i]:
+                continue
+            keep.append(i)
+            if i + 1 < len(cls_boxes):
+                ious = _bbox_iou_numpy(cls_boxes[i:i + 1], cls_boxes[i + 1:])
+                suppressed[i + 1:] |= (ious[0] > iou_thres)
+
+        if keep:
+            keep = np.array(keep)
+            all_boxes.append(cls_boxes[keep])
+            all_scores.append(cls_scores_f[keep])
+            all_labels.append(np.full(len(keep), c, dtype=np.int64))
+
+    if not all_boxes:
+        return (
+            np.zeros((0, 4), dtype=np.float32),
+            np.zeros((0,), dtype=np.float32),
+            np.zeros((0,), dtype=np.int64),
+        )
+
+    all_boxes = np.concatenate(all_boxes)
+    all_scores = np.concatenate(all_scores)
+    all_labels = np.concatenate(all_labels)
+
+    # Global top-k
+    if len(all_scores) > max_det:
+        topk = np.argpartition(all_scores, -max_det)[-max_det:]
+        topk = topk[np.argsort(all_scores[topk])[::-1]]
+        all_boxes = all_boxes[topk]
+        all_scores = all_scores[topk]
+        all_labels = all_labels[topk]
+
+    return all_boxes, all_scores, all_labels
+
 try:
     from thop import profile, clever_format
     HAS_THOP = True
@@ -175,7 +279,11 @@ class Evaluator:
     def _decode_v8_predictions(
         self, outputs: Dict[str, Any], H_img: int, W_img: int
     ) -> List[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
-        """Decode YOLOv8DetectHead DFL-based predictions."""
+        """Decode YOLOv8DetectHead DFL-based predictions with NMS.
+
+        Applies per-class NMS matching the official ultralytics pipeline:
+        DFL decode → sigmoid scores → conf filter → per-class NMS → top-300.
+        """
         from core.engine.loss import make_anchors, dist2bbox
 
         bbox_preds = outputs["bbox_preds"]
@@ -216,26 +324,30 @@ class Evaluator:
             * stride_tensor.view(1, -1, 1)  # (B, N, 4) xyxy pixel
         cls_scores = flat_cls.sigmoid()  # (B, N, nc)
 
+        # NMS parameters (matching official defaults)
+        conf_thres = 0.001
+        iou_thres = 0.7
+        max_det = 300
+
         results = []
         for b_idx in range(B):
-            boxes = decoded_boxes[b_idx].cpu().numpy()
-            scores_all = cls_scores[b_idx].cpu().numpy()  # (N, nc)
-            # Take max confidence and corresponding class
-            max_scores = scores_all.max(axis=1)  # (N,)
-            max_labels = scores_all.argmax(axis=1)  # (N,)
+            boxes = decoded_boxes[b_idx]  # (N, 4) xyxy
+            scores_all = cls_scores[b_idx]  # (N, nc)
 
-            # Top-k by score (max 300)
-            k = min(300, len(max_scores))
-            if k > 0:
-                topk_idx = np.argpartition(max_scores, -k)[-k:]
-                topk_idx = topk_idx[np.argsort(max_scores[topk_idx])[::-1]]
-            else:
-                topk_idx = np.array([], dtype=np.int64)
+            # Clip boxes to image boundary
+            boxes[:, 0].clamp_(0, W_img)
+            boxes[:, 1].clamp_(0, H_img)
+            boxes[:, 2].clamp_(0, W_img)
+            boxes[:, 3].clamp_(0, H_img)
+
+            boxes_np, scores_np, labels_np = _nms_per_class(
+                boxes, scores_all, nc, conf_thres, iou_thres, max_det
+            )
 
             results.append((
-                boxes[topk_idx].astype(np.float32),
-                max_scores[topk_idx].astype(np.float32),
-                max_labels[topk_idx].astype(np.int64),
+                boxes_np.astype(np.float32),
+                scores_np.astype(np.float32),
+                labels_np.astype(np.int64),
             ))
 
         return results
@@ -243,7 +355,7 @@ class Evaluator:
     def _decode_v5_predictions(
         self, outputs: Dict[str, Any], H_img: int, W_img: int
     ) -> List[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
-        """Decode DetectionHead (YOLOv5-style anchor-based) predictions."""
+        """Decode DetectionHead (YOLOv5-style anchor-based) predictions with NMS."""
         predictions = outputs["predictions"]
         if not isinstance(predictions, list) or len(predictions) == 0:
             return [
@@ -309,24 +421,61 @@ class Evaluator:
         cat_scores = torch.cat(all_decoded_scores, dim=1)  # (B, N)
         cat_labels = torch.cat(all_decoded_labels, dim=1)  # (B, N)
 
+        conf_thres = 0.001
+        iou_thres = 0.7
+        max_det = 300
+
         results = []
         for b_idx in range(B):
             boxes_np = cat_boxes[b_idx].cpu().numpy()
             scores_np = cat_scores[b_idx].cpu().numpy()
             labels_np = cat_labels[b_idx].cpu().numpy()
 
-            # Top-k by score (max 300)
-            k = min(300, len(scores_np))
-            if k > 0:
-                topk_idx = np.argpartition(scores_np, -k)[-k:]
-                topk_idx = topk_idx[np.argsort(scores_np[topk_idx])[::-1]]
-            else:
-                topk_idx = np.array([], dtype=np.int64)
+            # Clip to image
+            boxes_np[:, 0] = np.clip(boxes_np[:, 0], 0, W_img)
+            boxes_np[:, 1] = np.clip(boxes_np[:, 1], 0, H_img)
+            boxes_np[:, 2] = np.clip(boxes_np[:, 2], 0, W_img)
+            boxes_np[:, 3] = np.clip(boxes_np[:, 3], 0, H_img)
 
+            # Confidence filter
+            mask = scores_np > conf_thres
+            boxes_np = boxes_np[mask]
+            scores_np = scores_np[mask]
+            labels_np = labels_np[mask]
+
+            if len(scores_np) == 0:
+                results.append((
+                    np.zeros((0, 4), dtype=np.float32),
+                    np.zeros((0,), dtype=np.float32),
+                    np.zeros((0,), dtype=np.int64),
+                ))
+                continue
+
+            # Sort descending
+            order = np.argsort(scores_np)[::-1]
+            boxes_np = boxes_np[order]
+            scores_np = scores_np[order]
+            labels_np = labels_np[order]
+
+            # Class-respecting NMS
+            keep = []
+            suppressed = np.zeros(len(boxes_np), dtype=bool)
+            for i in range(len(boxes_np)):
+                if suppressed[i]:
+                    continue
+                keep.append(i)
+                if len(keep) >= max_det:
+                    break
+                if i + 1 < len(boxes_np):
+                    ious = _bbox_iou_numpy(boxes_np[i:i + 1], boxes_np[i + 1:])
+                    same_class = labels_np[i + 1:] == labels_np[i]
+                    suppressed[i + 1:] |= (ious[0] > iou_thres) & same_class
+
+            keep = np.array(keep)
             results.append((
-                boxes_np[topk_idx].astype(np.float32),
-                scores_np[topk_idx].astype(np.float32),
-                labels_np[topk_idx].astype(np.int64),
+                boxes_np[keep].astype(np.float32),
+                scores_np[keep].astype(np.float32),
+                labels_np[keep].astype(np.int64),
             ))
 
         return results

@@ -20,75 +20,6 @@
 
 项目的目录已经创建，也就是当前的工作目录，因此不需要再创建和进入。
 
-**初始化项目**：
-```bash
-# 安装 uv（如未安装）
-# macOS/Linux: curl -LsSf https://astral.sh/uv/install.sh | sh
-# Windows: powershell -c "irm https://astral.sh/uv/install.ps1 | iex"
-
-# 创建项目
-uv init custom-yolo
-cd custom-yolo
-
-# 创建并激活虚拟环境（Python >= 3.8）
-uv venv --python 3.10
-source .venv/bin/activate  # Windows: .venv\Scripts\activate
-```
-
-**管理依赖**：
-```bash
-# 安装运行时依赖
-uv pip install torch torchvision
-uv pip install numpy opencv-python pyyaml
-uv pip install albumentations tqdm
-
-# 安装开发依赖
-uv pip install pytest pytest-cov black ruff
-
-# 锁定依赖版本
-uv pip freeze > requirements.txt
-```
-
-**跨平台环境复现**：
-```bash
-# 其他开发者同步环境
-uv venv
-source .venv/bin/activate
-uv pip install -r requirements.txt
-```
-
-## 📁 项目结构设计
-
-```
-custom-yolo/
-├── configs/                    # 配置文件目录
-│   ├── default.yaml            # 标准3通道配置
-│   ├── multichannel.yaml       # 多通道配置（1/6/N通道）
-│   └── dual_image.yaml         # 双图拼接配置
-├── core/                       # 核心功能模块
-│   ├── data/                   # 数据模块（数据增强）
-│   │   ├── augmentations.py    # 增强基类与具体实现
-│   │   ├── dataset.py          # 数据集类
-│   │   └── dataloader.py       # 数据加载器工厂
-│   ├── model/                  # 模型模块（模型组装）
-│   │   ├── builder.py          # 模型组装器
-│   │   ├── registry.py         # 组件注册中心
-│   │   ├── backbones/          # 主干网络集合
-│   │   ├── necks/              # 颈部网络集合
-│   │   ├── heads/              # 检测头集合
-│   │   └── modules/            # 基础组件（注意力、卷积等）
-│   ├── engine/                 # 训练模块（训练循环）
-│   │   ├── trainer.py          # 通用训练器
-│   │   └── callbacks.py        # 回调系统（评估、保存、早停）
-│   └── evaluation/             # 评估模块
-│       └── evaluator.py        # 独立评估器
-├── scripts/                    # 入口脚本
-│   ├── train.py                # 训练入口
-│   └── evaluate.py             # 独立评估入口
-├── tests/                      # 单元测试
-├── pyproject.toml              # 项目元数据与工具配置
-└── requirements.txt            # 锁定依赖
-```
 
 ## 🧩 核心模块设计与依赖
 
@@ -165,95 +96,22 @@ custom-yolo/
 3.  支持分类别精度统计，便于分析模型在不同类别上的表现
 4.  评估结果以字典形式返回，便于程序化处理；同时支持生成可读文本报告
 
-## 🔄 数据流与模块协作
+## 开发计划
 
-```mermaid
-flowchart TD
-    A[配置文件 YAML] --> B[数据模块]
-    A --> C[模型模块]
-    A --> D[训练模块]
-    
-    B --> E[增强后数据]
-    C --> F[组装后模型]
-    
-    E --> D
-    F --> D
-    
-    D --> G[回调: 模型保存]
-    D --> H[回调: 评估器调用]
-    
-    H --> I[评估指标]
-    I --> J[最佳模型选择]
-    I --> K[早停判断]
-    
-    D --> L[训练完成]
-    L --> M[独立评估脚本]
-    M --> N[最终评估报告]
-```
+### 1. 完成基本功能
 
-## 🔌 多通道与双图输入支持策略
+将官方库的基本功能迁移到本项目，要求具备 数据加载、数据增强、模型组装、模型训练、模型评估等功能。
 
-### 支持原理
-本方案通过**数据模块**和**模型模块**的协同配置，统一支持任意通道数输入，无需修改训练引擎。
+### 2. 优化模型组装的功能
 
-### 常见场景配置
+要求调整模型组装功能，复用官方仓库中的模型参数配置文件，避免在模型参数方面与官方存在不一致。
 
-| 场景 | 数据增强配置 | 模型配置 | 说明 |
-|------|-------------|---------|------|
-| 单通道灰度 | `ChannelReducer(target=1)` | `input_channels: 1` | 将原始图转为灰度 |
-| 标准三通道 | 默认增强 | `input_channels: 3` | 标准 RGB 输入 |
-| 六通道拼接 | `ImagePairConcat` | `input_channels: 6` | 两张三通道图拼接 |
-| 自定义 N 通道 | 自定义 `ChannelComposer` | `input_channels: N` | 从多个源合成多通道 |
+实施方法： 
 
-### 双图拼接的实现路径
-1.  **数据集**：`__getitem__` 方法返回包含 `image_rgb` 和 `image_nir` 两个键的字典
-2.  **增强流水线**：首先应用 `ImagePairConcat`，将两张图沿通道维拼接为 (H, W, 6)
-3.  **模型组装**：设置 `input_channels: 6`，模型第一层自动接受6通道输入
-4.  **训练与评估**：完全透明，将6通道数据视为标准输入
-
-## 🧪 自定义扩展开发指南
-
-### 自定义数据增强
-1.  在 `core/data/augmentations.py` 中创建继承 `BaseAugmentation` 的类
-2.  实现 `__call__` 方法接收和返回数据字典
-3.  在配置文件中注册到 `pipeline` 列表
-
-### 自定义模型组件
-1.  在对应目录（`backbones/`、`necks/`、`heads/`）创建新文件
-2.  创建继承 `nn.Module` 的类，遵循输入输出接口约定
-3.  使用注册器注册：`REGISTRY.register_backbone('MyBackbone', MyBackbone)`
-4.  在配置文件中指定 `type: 'MyBackbone'`
-
-### 自定义评估指标
-1.  在 `Evaluator.evaluate` 方法中调用自定义指标计算函数
-2.  将结果添加到返回的 `metrics` 字典
-3.  可选：在 `generate_report` 方法中添加对应显示逻辑
-
-## 📝 实施步骤与验证方法
-
-### 步骤一：环境搭建
-**操作**：使用 uv 初始化项目，安装所有依赖
-**验证**：运行 `python -c "import torch; print(torch.cuda.is_available())"` 确认环境就绪
-
-### 步骤二：数据模块实现
-**操作**：实现 `BaseAugmentation`、`AugmentationPipeline` 和至少两个具体增强类
-**验证**：运行单元测试，确认双图拼接后输出 (H, W, 6) 形状
-
-### 步骤三：模型模块实现
-**操作**：实现 `ModelRegistry` 和 `ModelAssembler`，注册一个自定义主干网络
-**验证**：配置 `input_channels=6`，组装模型并传入随机张量，确认前向传播无错误
-
-### 步骤四：训练引擎实现
-**操作**：实现 `Trainer` 和基础回调（`ModelCheckpoint`、`EarlyStopping`）
-**验证**：使用模拟数据训练2个 epoch，确认模型文件保存且损失下降
-
-### 步骤五：评估模块实现
-**操作**：实现 `Evaluator`，支持准确率、推理时间、模型大小等指标
-**验证**：加载训练后的模型进行评估，确认报告生成正确
-
-### 步骤六：端到端集成测试
-**操作**：编写完整配置文件，串联所有模块完成训练+评估流程
-**验证**：使用模拟多通道数据运行完整流程，输出评估报告
+1. 下载官方的模型参数配置文件
+2. 在本项目中直接通过路径引用官方的模型参数文件
+3. 将官方仓库中的基本模块的实现复制到本仓库中，以保证模型可以正常组装
+4. 调整模型组装的代码，使用注册机制来组装
 
 ## 🔗 关键参考链接
 

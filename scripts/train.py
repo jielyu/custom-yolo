@@ -74,6 +74,10 @@ def main():
         lr=training_config.get("lr", 1e-3),
         device=device,
         callbacks=callbacks,
+        warmup_epochs=training_config.get("warmup_epochs", 3.0),
+        warmup_bias_lr=training_config.get("warmup_bias_lr", 0.1),
+        warmup_momentum=training_config.get("warmup_momentum", 0.8),
+        lrf=training_config.get("lrf", 0.01),
     )
 
     print(f"Starting training on {device}...")

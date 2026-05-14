@@ -4,7 +4,7 @@ model:
   backbone:
     type: "YOLOv12Backbone"
     params:
-      width_multiple: 0.25
+      width_multiple: 0.50
       depth_multiple: 0.33
   neck:
     type: "YOLOv12Neck"
@@ -75,11 +75,15 @@ data:
           bgr_to_rgb: true
 
 training:
-  epochs: 5
+  epochs: 1
   lr: 0.01
   device: "cuda"
   save_dir: "./checkpoints/yolov12n_coco"
   early_stopping_patience: 10
+  warmup_epochs: 0.0
+  warmup_bias_lr: 0.1
+  warmup_momentum: 0.8
+  lrf: 0.01
 
 evaluation:
   num_classes: 80

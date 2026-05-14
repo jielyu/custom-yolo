@@ -8,30 +8,31 @@ Custom YOLO detection framework that decouples Ultralytics YOLO into four indepe
 
 ## Environment & Commands
 
-**Package manager**: `uv` with Python 3.10+. Virtual env at `.venv/`.
+**管理依赖包**: 必须使用 `uv` 提供的接口来安装和卸载第三方包
 ```bash
+# 激活环境
 source .venv/bin/activate
-uv pip install -e ".[dev]"   # install with dev deps (pytest, ruff, black)
+# 安装
+uv add $package_name
+# 卸载
+uv remove $package_name
 ```
 
-**Run tests** (all CPU-only, no GPU or external dataset needed):
+**运行Python程序**: 运行 python 程序时，一定要使用 `uv` 来运行
 ```bash
-pytest                          # run all tests
-pytest tests/test_builder.py    # single test file
-pytest -k "test_forward"        # run tests matching keyword
-pytest --cov=core --cov-report=term-missing  # with coverage
+uv run python xxx
 ```
 
 **Train**:
 ```bash
-python scripts/train.py --config configs/default.yaml
-python scripts/train.py --config configs/multichannel.yaml --device cuda
-python scripts/train.py --config configs/v8/yolov8n.yaml --resume checkpoints/last.pt
+uv run python scripts/train.py --config configs/default.yaml
+uv run python scripts/train.py --config configs/multichannel.yaml --device cuda
+uv run python scripts/train.py --config configs/v8/yolov8n.yaml --resume checkpoints/last.pt
 ```
 
 **Evaluate**:
 ```bash
-python scripts/evaluate.py --config configs/default.yaml --checkpoint checkpoints/best.pt
+uv run python scripts/evaluate.py --config configs/default.yaml --checkpoint checkpoints/best.pt
 ```
 
 **Lint/format** (no config in pyproject.toml, use default settings):

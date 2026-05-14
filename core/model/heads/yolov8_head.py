@@ -52,14 +52,17 @@ class YOLOv8DetectHead(nn.Module):
         self._initialize_biases()
 
     def _initialize_biases(self):
-        """Initialize classification biases to favor background.
+        """Initialize classification and regression biases.
 
-        Matches official YOLO init: cls bias = log(1 / (nc - 1)),
-        which gives initial sigmoid output ≈ 1/nc, heavily biased toward background.
+        Matches official YOLO init:
+          - cls bias = log(1 / (nc - 1)), biased toward background
+          - reg bias = 1.0, gives uniform DFL distribution
         """
         bias_init = math.log(1 / max(self.num_classes - 1, 1))
         for cls_seq in self.cls_branch:
             nn.init.constant_(cls_seq[-1].bias, bias_init)
+        for reg_seq in self.reg_branch:
+            nn.init.constant_(reg_seq[-1].bias, 1.0)
 
     def forward(self, features):
         """Predict bounding boxes and class scores for each feature level.
