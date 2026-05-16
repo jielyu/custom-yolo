@@ -64,7 +64,13 @@ def main():
         data_loader = data_loader or _
         print("Warning: No validation loader, using train loader for evaluation")
 
-    evaluator = Evaluator(model, device=args.device)
+    evaluator = Evaluator(
+        model,
+        device=args.device,
+        conf_threshold=eval_config.get("conf_threshold", 0.001),
+        iou_threshold=eval_config.get("iou_threshold", 0.7),
+        max_detections=eval_config.get("max_detections", 300),
+    )
     print(f"Evaluating on {args.device}...")
     metrics = evaluator.evaluate(data_loader, num_classes=num_classes)
 

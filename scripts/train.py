@@ -58,11 +58,18 @@ def main():
     # Create callbacks
     save_dir = training_config.get("save_dir", "./checkpoints")
     data_config = config.get("data", {})
+    eval_config = config.get("evaluation", {})
     num_classes = data_config.get("num_classes", 80)
     callbacks = [
         ModelCheckpoint(save_dir=save_dir, save_best_only=False),
         EarlyStopping(patience=training_config.get("early_stopping_patience", 10)),
-        EvaluationCallback(num_classes=num_classes, max_val_batches=0),
+        EvaluationCallback(
+            num_classes=num_classes,
+            conf_threshold=eval_config.get("conf_threshold", 0.001),
+            iou_threshold=eval_config.get("iou_threshold", 0.7),
+            max_detections=eval_config.get("max_detections", 300),
+            max_val_batches=0,
+        ),
     ]
 
     # Train
@@ -91,7 +98,13 @@ def main():
 
     # Quick evaluation
     print("\nRunning evaluation on validation set...")
-    evaluator = Evaluator(model, device=device)
+    evaluator = Evaluator(
+        model,
+        device=device,
+        conf_threshold=eval_config.get("conf_threshold", 0.001),
+        iou_threshold=eval_config.get("iou_threshold", 0.7),
+        max_detections=eval_config.get("max_detections", 300),
+    )
     eval_metrics = evaluator.evaluate(val_loader if val_loader else train_loader)
     print(eval_metrics["report"])
 

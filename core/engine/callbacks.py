@@ -168,18 +168,21 @@ class EvaluationCallback(Callback):
     def __init__(
         self,
         num_classes: int = 80,
-        iou_threshold: float = 0.5,
+        conf_threshold: float = 0.001,
+        iou_threshold: float = 0.7,
         max_detections: int = 300,
         max_val_batches: int = 0,
     ):
         """
         Args:
             num_classes: Number of object classes.
-            iou_threshold: IoU threshold for mAP computation (default 0.5).
+            conf_threshold: Confidence threshold for NMS (default 0.001).
+            iou_threshold: IoU threshold for NMS (default 0.7).
             max_detections: Max predictions to keep per image.
             max_val_batches: Max val batches to evaluate (0 = all).
         """
         self.num_classes = num_classes
+        self.conf_threshold = conf_threshold
         self.iou_threshold = iou_threshold
         self.max_detections = max_detections
         self.max_val_batches = max_val_batches
@@ -367,8 +370,8 @@ class EvaluationCallback(Callback):
 
         from torchvision.ops import batched_nms
 
-        conf_thres = 0.0
-        iou_thres = 0.65
+        conf_thres = self.conf_threshold
+        iou_thres = self.iou_threshold
         max_det = self.max_detections
 
         results = []

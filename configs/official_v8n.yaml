@@ -83,5 +83,5 @@ training:
 
 evaluation:
   conf_threshold: 0.001
-  iou_threshold: 0.65
+  iou_threshold: 0.7
   max_detections: 300

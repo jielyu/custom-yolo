@@ -110,10 +110,20 @@ class Evaluator:
     Computes accuracy, mAP, FPS, inference time, parameter count, and FLOPs.
     """
 
-    def __init__(self, model: nn.Module, device: str = "cpu"):
+    def __init__(
+        self,
+        model: nn.Module,
+        device: str = "cpu",
+        conf_threshold: float = 0.001,
+        iou_threshold: float = 0.7,
+        max_detections: int = 300,
+    ):
         self.model = model
         self.device = torch.device(device if torch.cuda.is_available() else "cpu")
         self.model.to(self.device)
+        self.conf_threshold = conf_threshold
+        self.iou_threshold = iou_threshold
+        self.max_detections = max_detections
 
     def evaluate(self, data_loader, num_classes: int = 10) -> Dict[str, Any]:
         """Run full evaluation on a data loader.
@@ -307,10 +317,9 @@ class Evaluator:
             * stride_tensor.view(1, -1, 1)  # (B, N, 4) xyxy pixel
         cls_scores = flat_cls.sigmoid()  # (B, N, nc)
 
-        # NMS parameters (matching official defaults)
-        conf_thres = 0.0
-        iou_thres = 0.7
-        max_det = 300
+        conf_thres = self.conf_threshold
+        iou_thres = self.iou_threshold
+        max_det = self.max_detections
 
         results = []
         for b_idx in range(B):
@@ -404,9 +413,9 @@ class Evaluator:
         cat_scores = torch.cat(all_decoded_scores, dim=1)  # (B, N)
         cat_labels = torch.cat(all_decoded_labels, dim=1)  # (B, N)
 
-        conf_thres = 0.001
-        iou_thres = 0.7
-        max_det = 300
+        conf_thres = self.conf_threshold
+        iou_thres = self.iou_threshold
+        max_det = self.max_detections
 
         results = []
         for b_idx in range(B):
