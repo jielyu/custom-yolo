@@ -2,6 +2,7 @@
 checkpoints/
 uv.lock
 export/
+predictions.json
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
