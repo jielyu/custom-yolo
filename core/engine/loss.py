@@ -539,7 +539,7 @@ def detection_loss(predictions, targets):
     if 'bbox_preds' in predictions and 'cls_preds' in predictions:
         # v8/v12 anchor-free head → use official v8 loss
         nc = predictions['cls_preds'][0].shape[1]
-        focal_gamma = predictions.get('focal_gamma', 0.0)
+        focal_gamma = predictions.get('focal_gamma', 1.5)
         v8_loss = v8DetectionLoss(num_classes=nc, focal_gamma=focal_gamma)
         return v8_loss(predictions, targets)
 

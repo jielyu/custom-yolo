@@ -373,18 +373,13 @@ class OfficialModelParser:
         ch_out = _compute_output_channels(layers, input_channels, head_from_indices)
         feature_extractor._out_channels = ch_out
 
-        # 5. Create YOLOv8DetectHead
-        try:
-            head = ModelRegistry.get_head(
-                "YOLOv8DetectHead",
-                in_channels_list=ch_out,
-                num_classes=nc,
-            )
-        except KeyError:
-            raise RuntimeError(
-                "YOLOv8DetectHead not registered. "
-                "Make sure core.model.heads.yolov8_head is imported."
-            )
+        # 5. Create official Detect head (matching ultralytics channel widths)
+        from core.model.modules.official.head import Detect
+
+        head = Detect(nc=nc, ch=tuple(ch_out))
+        # Set strides: v8/v12 models use [8, 16, 32] for 3 scales
+        head.stride = torch.tensor([8, 16, 32][: len(ch_out)])
+        head.bias_init()
 
         # 6. Assemble:backbone+neck in feature_extractor, identity neck, head
         return YOLOModel(feature_extractor, nn.Identity(), head)

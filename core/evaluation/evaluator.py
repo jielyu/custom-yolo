@@ -39,13 +39,17 @@ def _nms_per_class(
     iou_thres: float,
     max_det: int,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Per-class NMS on decoded predictions, matching official ultralytics.
+    """GPU batched NMS matching official ultralytics pipeline.
+
+    Uses torchvision.ops.batched_nms for fast GPU-accelerated NMS.
+    Takes max score/class per box (class-agnostic box selection) then
+    applies class-aware NMS in a single batched call.
 
     Args:
         boxes: (N, 4) tensor xyxy, already clamped to image bounds.
         scores: (N, nc) tensor, sigmoid already applied.
         nc: number of classes.
-        conf_thres: confidence threshold per class.
+        conf_thres: confidence threshold.
         iou_thres: IoU threshold for NMS.
         max_det: maximum detections per image.
 
@@ -54,64 +58,43 @@ def _nms_per_class(
         scores_np: (M,) numpy float.
         labels_np: (M,) numpy int.
     """
-    boxes_np = boxes.detach().cpu().numpy()
-    scores_all = scores.detach().cpu().numpy()
+    from torchvision.ops import batched_nms
 
-    all_boxes = []
-    all_scores = []
-    all_labels = []
+    # Max score and class per box
+    max_scores, max_labels = scores.max(dim=1)
 
-    for c in range(nc):
-        cls_scores = scores_all[:, c]
-        mask = cls_scores > conf_thres
-        if not mask.any():
-            continue
-
-        cls_boxes = boxes_np[mask]
-        cls_scores_f = cls_scores[mask]
-
-        # Sort descending by score
-        order = np.argsort(cls_scores_f)[::-1]
-        cls_boxes = cls_boxes[order]
-        cls_scores_f = cls_scores_f[order]
-
-        # NMS: greedily keep highest-score box, suppress overlaps
-        keep = []
-        suppressed = np.zeros(len(cls_boxes), dtype=bool)
-        for i in range(len(cls_boxes)):
-            if suppressed[i]:
-                continue
-            keep.append(i)
-            if i + 1 < len(cls_boxes):
-                ious = _bbox_iou_numpy(cls_boxes[i:i + 1], cls_boxes[i + 1:])
-                suppressed[i + 1:] |= (ious[0] > iou_thres)
-
-        if keep:
-            keep = np.array(keep)
-            all_boxes.append(cls_boxes[keep])
-            all_scores.append(cls_scores_f[keep])
-            all_labels.append(np.full(len(keep), c, dtype=np.int64))
-
-    if not all_boxes:
+    # Confidence filter
+    mask = max_scores > conf_thres
+    if not mask.any():
         return (
             np.zeros((0, 4), dtype=np.float32),
             np.zeros((0,), dtype=np.float32),
             np.zeros((0,), dtype=np.int64),
         )
 
-    all_boxes = np.concatenate(all_boxes)
-    all_scores = np.concatenate(all_scores)
-    all_labels = np.concatenate(all_labels)
+    boxes_f = boxes[mask]
+    scores_f = max_scores[mask]
+    labels_f = max_labels[mask]
 
-    # Global top-k
-    if len(all_scores) > max_det:
-        topk = np.argpartition(all_scores, -max_det)[-max_det:]
-        topk = topk[np.argsort(all_scores[topk])[::-1]]
-        all_boxes = all_boxes[topk]
-        all_scores = all_scores[topk]
-        all_labels = all_labels[topk]
+    # GPU batched NMS (class-aware, single kernel call)
+    keep = batched_nms(boxes_f, scores_f, labels_f, iou_thres)
 
-    return all_boxes, all_scores, all_labels
+    boxes_f = boxes_f[keep]
+    scores_f = scores_f[keep]
+    labels_f = labels_f[keep]
+
+    # Top-k by score
+    if len(scores_f) > max_det:
+        topk = scores_f.topk(max_det).indices
+        boxes_f = boxes_f[topk]
+        scores_f = scores_f[topk]
+        labels_f = labels_f[topk]
+
+    return (
+        boxes_f.cpu().numpy().astype(np.float32),
+        scores_f.cpu().numpy().astype(np.float32),
+        labels_f.cpu().numpy().astype(np.int64),
+    )
 
 try:
     from thop import profile, clever_format
@@ -325,7 +308,7 @@ class Evaluator:
         cls_scores = flat_cls.sigmoid()  # (B, N, nc)
 
         # NMS parameters (matching official defaults)
-        conf_thres = 0.001
+        conf_thres = 0.0
         iou_thres = 0.7
         max_det = 300
 

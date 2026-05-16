@@ -79,7 +79,7 @@ training:
   warmup_bias_lr: 0.1
   resume: null
   device: "cuda"
-  save_dir: "./checkpoints/yolov12n_coco"
+  save_dir: "./checkpoints/yolov8n_coco"
 
 evaluation:
   conf_threshold: 0.001

@@ -118,6 +118,21 @@
 4. 调整模型组装的代码，使用注册机制来组装
 5. 调整其他代码以适应模型组装功能的调整
 
+### 3. 优化mAP指标保持与官方实现一致
+
+使用 `configs/official_v12n.yaml` 训练的模型mAP只有 0.1 左右，而官方 yolov12n在1个epoch时mAP能达到 0.4 以上，要求与官方保持一致。
+
+基本要求：
+
+1. 必须使用 `uv` 提供的 `python` 来运行程序，比如 `uv run python xxx.py`
+
+实施方法：
+
+1. 确保模型组装与官方实现一致，目前 head 部分明显不一致
+2. 损失函数与官方保持一致
+3. 数据增强与官方保持一致
+4. 数据归一化保持一致
+
 ## 🔗 关键参考链接
 
 - **Ultralytics YOLO 仓库**：[https://github.com/ultralytics/ultralytics](https://github.com/ultralytics/ultralytics)

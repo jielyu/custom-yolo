@@ -1,0 +1,87 @@
+# Sample configuration using official Ultralytics YAML model definitions
+# This uses the OfficialModelParser to build models with parameter-identical
+# backbone and neck to the official Ultralytics implementation.
+
+model:
+  # Use official Ultralytics YAML model config (backbone + neck from official)
+  official_yaml: "configs/official/v12/yolo12.yaml"
+  input_channels: 3
+  num_classes: 80
+  scale: "n"  # n, s, m, l, x
+
+data:
+  dataset_type: "coco"
+  data_root: "/home/jielyu/Datasets/MSCOCO"
+  train_split: "train2017"
+  val_split: "val2017"
+  image_size: [640, 640]
+  num_classes: 80
+  num_channels: 3
+  batch_size: 16
+  num_workers: 8
+  augmentation:
+    augmentations:
+      # === Ultralytics official augmentation pipeline ===
+      # 1. Mosaic: 4-image mosaic (p=1.0)
+      - type: "Mosaic"
+        params:
+          p: 1.0
+          imgsz: 640
+      # 2. Random affine: scale ±50%, translate ±10%
+      - type: "RandomPerspective"
+        params:
+          degrees: 0.0
+          translate: 0.1
+          scale: 0.5
+          shear: 0.0
+          perspective: 0.0
+      # 3. MixUp (disabled by default in official training)
+      - type: "MixUp"
+        params:
+          p: 0.0
+      # 4. Albumentations: Blur/MedianBlur/ToGray/CLAHE (p=0.01 each)
+      - type: "Albumentations"
+        params:
+          p: 1.0
+      # 5. HSV jitter: hue=±0.015, sat=±0.7, val=±0.4
+      - type: "RandomHSV"
+        params:
+          hgain: 0.015
+          sgain: 0.7
+          vgain: 0.4
+      # 6. Horizontal flip (p=0.5)
+      - type: "RandomFlip"
+        params:
+          p: 0.5
+          direction: "horizontal"
+      # 7. LetterBox resize + pad (640x640, stride=32)
+      - type: "LetterBox"
+        params:
+          new_shape: [640, 640]
+          auto: false
+          scaleup: true
+          stride: 32
+      # 8. Format: numpy→tensor, BGR→RGB, HWC→CHW
+      - type: "Format"
+        params:
+          normalize: false
+          bbox_format: "xyxy"
+          bgr_to_rgb: true
+
+training:
+  epochs: 100
+  optimizer: "SGD"
+  lr: 0.01
+  momentum: 0.937
+  weight_decay: 0.0005
+  warmup_epochs: 0
+  warmup_momentum: 0.8
+  warmup_bias_lr: 0.1
+  resume: null
+  device: "cuda"
+  save_dir: "./checkpoints/yolov12n_coco"
+
+evaluation:
+  conf_threshold: 0.001
+  iou_threshold: 0.65
+  max_detections: 300

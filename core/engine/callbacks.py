@@ -365,24 +365,57 @@ class EvaluationCallback(Callback):
             * stride_tensor.view(1, -1, 1)  # (B, N, 4) xyxy pixel
         cls_scores = flat_cls.sigmoid()
 
+        from torchvision.ops import batched_nms
+
+        conf_thres = 0.0
+        iou_thres = 0.65
+        max_det = self.max_detections
+
         results = []
         for b_idx in range(B):
-            boxes = decoded_boxes[b_idx].cpu().numpy()
-            scores_all = cls_scores[b_idx].cpu().numpy()
-            max_scores = scores_all.max(axis=1)
-            max_labels = scores_all.argmax(axis=1)
+            boxes = decoded_boxes[b_idx]  # (N, 4) xyxy on GPU
+            scores_mat = cls_scores[b_idx]  # (N, nc) on GPU
 
-            k = min(self.max_detections, len(max_scores))
-            if k > 0:
-                topk_idx = np.argpartition(max_scores, -k)[-k:]
-                topk_idx = topk_idx[np.argsort(max_scores[topk_idx])[::-1]]
-            else:
-                topk_idx = np.array([], dtype=np.int64)
+            # Clip to image boundary
+            boxes[:, 0].clamp_(0, W_img)
+            boxes[:, 1].clamp_(0, H_img)
+            boxes[:, 2].clamp_(0, W_img)
+            boxes[:, 3].clamp_(0, H_img)
+
+            # Max score and class per box
+            max_scores, max_labels = scores_mat.max(dim=1)
+
+            # Confidence filter
+            mask = max_scores > conf_thres
+            if not mask.any():
+                results.append((
+                    np.zeros((0, 4), dtype=np.float32),
+                    np.zeros((0,), dtype=np.float32),
+                    np.zeros((0,), dtype=np.int64),
+                ))
+                continue
+
+            boxes_f = boxes[mask]
+            scores_f = max_scores[mask]
+            labels_f = max_labels[mask]
+
+            # GPU batched NMS
+            keep = batched_nms(boxes_f, scores_f, labels_f, iou_thres)
+            boxes_f = boxes_f[keep]
+            scores_f = scores_f[keep]
+            labels_f = labels_f[keep]
+
+            # Top-k
+            if len(scores_f) > max_det:
+                topk = scores_f.topk(max_det).indices
+                boxes_f = boxes_f[topk]
+                scores_f = scores_f[topk]
+                labels_f = labels_f[topk]
 
             results.append((
-                boxes[topk_idx].astype(np.float32),
-                max_scores[topk_idx].astype(np.float32),
-                max_labels[topk_idx].astype(np.int64),
+                boxes_f.cpu().numpy().astype(np.float32),
+                scores_f.cpu().numpy().astype(np.float32),
+                labels_f.cpu().numpy().astype(np.int64),
             ))
         return results
 
